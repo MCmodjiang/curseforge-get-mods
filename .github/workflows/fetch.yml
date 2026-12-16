@@ -1,0 +1,45 @@
+name: CurseForge Sync
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests
+
+      - name: 增量抓取
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: python fetch_incremental.py
+
+      - name: 生成索引
+        run: python build_index.py
+
+      - name: 上传 Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: "mods-data"
+          files: |
+            data/*.json
+            index/mods_index.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 保存进度
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add state/progress.json
+          git commit -m "Update progress" || echo "No changes"
+          git push
