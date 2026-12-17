@@ -1,652 +1,103 @@
-
-from __future__ import annotations
-
-import hashlib
-import json
-import logging
-import os
-import re
-import shutil
-import sys
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote
-
+import os, re, json, shutil, time
 import requests
+from sync_common import load_json, sha256_file, ASSET_MAX_BYTES
 
-ROOT_DIR = Path(__file__).resolve().parent
-RELEASE_DIR = ROOT_DIR / "work" / "release"
-PUBLISH_DIR = ROOT_DIR / "work" / "publish"
-STATE_DIR = ROOT_DIR / "state"
-PROGRESS_FILE = STATE_DIR / "progress.json"
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "work" / "release"
+API = "https://api.github.com"
+TAG = os.getenv("RELEASE_TAG", "mods-data")
+MANAGED = re.compile(r"^(?:manifest|mods_index|mods)-v[0-9A-Za-z_.-]+\\.json$")
 
-GITHUB_API = "https://api.github.com"
-RELEASE_TAG = "mods-data"
-
-REQUEST_TIMEOUT = (15, 120)
-ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
-logger = logging.getLogger(__name__)
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def get_environment() -> tuple[str, str]:
-    repository = os.environ.get("GITHUB_REPOSITORY", "")
-    token = os.environ.get("GITHUB_TOKEN", "")
-
-    if not repository or "/" not in repository:
-        raise RuntimeError("缺少有效的 GITHUB_REPOSITORY。")
-
+def headers():
+    token = os.getenv("GITHUB_TOKEN", "")
     if not token:
-        raise RuntimeError("缺少 GITHUB_TOKEN。")
+        raise RuntimeError("GITHUB_TOKEN is missing.")
+    return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28"}
 
-    return repository, token
-
-
-def github_headers(token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-
-
-def api_request(
-    method: str,
-    url: str,
-    token: str,
-    **kwargs: Any,
-) -> requests.Response:
-    response = requests.request(
-        method,
-        url,
-        headers=github_headers(token),
-        timeout=REQUEST_TIMEOUT,
-        **kwargs,
-    )
-
+def req(method, url, **kwargs):
+    response = requests.request(method, url, headers=headers(), timeout=180, **kwargs)
     response.raise_for_status()
     return response
 
-
-def make_version() -> str:
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
-    run_id = os.environ.get("GITHUB_RUN_ID", "local")
-    run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-
-    # 只允许安全字符进入资产名称。
-    safe_run_id = re.sub(r"[^A-Za-z0-9_-]", "_", run_id)
-    safe_attempt = re.sub(r"[^A-Za-z0-9_-]", "_", run_attempt)
-
-    return f"{timestamp}-{safe_run_id}-{safe_attempt}"
-
-
-def load_json(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as file:
-        value = json.load(file)
-
-    if not isinstance(value, dict):
-        raise RuntimeError(f"JSON 根节点不是对象：{path.name}")
-
-    return value
-
-
-def save_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    temporary_path = path.with_name(path.name + ".tmp")
-
-    with temporary_path.open("w", encoding="utf-8") as file:
-        json.dump(
-            value,
-            file,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-        file.write("\n")
-        file.flush()
-        os.fsync(file.fileno())
-
-    temporary_path.replace(path)
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-
-    with path.open("rb") as file:
-        while True:
-            block = file.read(1024 * 1024)
-            if not block:
-                break
-            digest.update(block)
-
-    return digest.hexdigest()
-
-
-def verify_local_asset(path: Path) -> int:
-    if not path.is_file():
-        raise RuntimeError(f"待发布文件不存在：{path}")
-
-    size = path.stat().st_size
-
-    if size <= 0:
-        raise RuntimeError(f"待发布文件为空：{path.name}")
-
-    if size >= ASSET_MAX_BYTES:
-        raise RuntimeError(
-            f"资产达到或超过 2 GiB 限制：{path.name}，"
-            f"大小 {size} 字节"
-        )
-
-    return size
-
-
-def prepare_versioned_assets(version: str) -> tuple[Path, list[Path], str]:
-    """复制数据并统一改为唯一版本名称。"""
-    source_manifest_path = RELEASE_DIR / "manifest.json"
-    source_index_path = RELEASE_DIR / "mods_index.json"
-
-    if not source_manifest_path.is_file():
-        raise RuntimeError("缺少 work/release/manifest.json。")
-
-    if not source_index_path.is_file():
-        raise RuntimeError("缺少 work/release/mods_index.json。")
-
-    manifest = load_json(source_manifest_path)
-    index = load_json(source_index_path)
-
-    source_assets = manifest.get("assets")
-
-    if not isinstance(source_assets, list) or not source_assets:
-        raise RuntimeError("manifest 中没有有效的数据分片。")
-
-    if not isinstance(index.get("mods"), dict):
-        raise RuntimeError("索引中的 mods 字段无效。")
-
-    PUBLISH_DIR.parent.mkdir(parents=True, exist_ok=True)
-
-    if PUBLISH_DIR.exists():
-        shutil.rmtree(PUBLISH_DIR)
-
-    PUBLISH_DIR.mkdir(parents=True)
-
-    old_to_new: dict[str, str] = {}
-    new_assets: list[dict[str, Any]] = []
-    upload_files: list[Path] = []
-
-    # 版本化数据分片。
-    for number, asset in enumerate(source_assets, start=1):
-        if not isinstance(asset, dict):
-            raise RuntimeError("manifest 中存在无效分片项目。")
-
-        old_name = asset.get("name")
-
-        if not isinstance(old_name, str) or Path(old_name).name != old_name:
-            raise RuntimeError("分片名称无效。")
-
-        source_path = RELEASE_DIR / old_name
-        size = verify_local_asset(source_path)
-
-        new_name = f"mods_{version}_{number:05d}.json"
-        destination = PUBLISH_DIR / new_name
-
-        shutil.copyfile(source_path, destination)
-
-        if destination.stat().st_size != size:
-            raise RuntimeError(f"复制文件大小不一致：{new_name}")
-
-        digest = sha256_file(destination)
-
-        new_asset = dict(asset)
-        new_asset.update(
-            {
-                "name": new_name,
-                "size": size,
-                "sha256": digest,
-            }
-        )
-
-        new_assets.append(new_asset)
-        upload_files.append(destination)
-        old_to_new[old_name] = new_name
-
-    # 更新索引中的分片引用。
-    mod_mapping = index["mods"]
-
-    for mod_id, old_name in list(mod_mapping.items()):
-        if old_name not in old_to_new:
-            raise RuntimeError(
-                f"索引引用了 manifest 中不存在的分片：{old_name}"
-            )
-
-        mod_mapping[mod_id] = old_to_new[old_name]
-
-    index["assets"] = new_assets
-    index["generated_at"] = utc_now()
-    index["data_generated_at"] = manifest.get("generated_at")
-
+def main():
+    repo = os.getenv("GITHUB_REPOSITORY", "")
+    if not repo:
+        raise RuntimeError("GITHUB_REPOSITORY is missing.")
+    source_manifest = load_json(DATA / "manifest.json")
+    version = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.getenv("GITHUB_RUN_ID", "local")
+    assets = []
+    for item in source_manifest["assets"]:
+        name = item["name"]
+        src = DATA / name
+        if src.stat().st_size >= ASSET_MAX_BYTES or sha256_file(src) != item["sha256"]:
+            raise RuntimeError(f"Asset validation failed: {name}")
+        versioned = f"mods-v{version}-{Path(name).stem.split('-')[-1]}.json"
+        target = DATA / versioned
+        shutil.copy2(src, target)
+        assets.append({"name": versioned, "size": target.stat().st_size, "count": item["count"], "sha256": sha256_file(target)})
+    index_src = DATA / "mods_index.json"
     index_name = f"mods_index-v{version}.json"
-    index_path = PUBLISH_DIR / index_name
-    save_json(index_path, index)
-
-    index_size = verify_local_asset(index_path)
-    index_hash = sha256_file(index_path)
-
-    # 更新 manifest 中的版本化资产引用。
-    manifest["assets"] = new_assets
-    manifest["total_assets"] = len(new_assets)
-    manifest["generated_at"] = utc_now()
-    manifest["version"] = version
-    manifest["index"] = {
-        "name": index_name,
-        "size": index_size,
-        "sha256": index_hash,
-        "total_mods": index.get("total_mods"),
-    }
-
+    index_target = DATA / index_name
+    shutil.copy2(index_src, index_target)
+    index_info = {"name": index_name, "size": index_target.stat().st_size, "sha256": sha256_file(index_target)}
+    final_manifest = dict(source_manifest)
+    if final_manifest.get("pending_incremental_watermark"):
+        final_manifest["incremental_watermark"] = final_manifest.pop("pending_incremental_watermark")
+    final_manifest["assets"] = assets
+    final_manifest["index"] = index_info
+    final_manifest["version"] = version
     manifest_name = f"manifest-v{version}.json"
-    manifest_path = PUBLISH_DIR / manifest_name
-    save_json(manifest_path, manifest)
+    manifest_path = DATA / manifest_name
+    manifest_path.write_text(json.dumps(final_manifest, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    upload_files = [DATA / a["name"] for a in assets] + [index_target, manifest_path]
 
-    verify_local_asset(manifest_path)
-
-    upload_files.append(index_path)
-    upload_files.append(manifest_path)
-
-    # 再次检查所有待上传文件。
-    for file_path in upload_files:
-        verify_local_asset(file_path)
-
-    return manifest_path, upload_files, manifest_name
-
-
-def get_or_create_release(
-    repository: str,
-    token: str,
-) -> dict[str, Any]:
-    url = (
-        f"{GITHUB_API}/repos/{repository}"
-        f"/releases/tags/{RELEASE_TAG}"
-    )
-
-    response = requests.get(
-        url,
-        headers=github_headers(token),
-        timeout=REQUEST_TIMEOUT,
-    )
-
-    if response.status_code == 200:
-        release = response.json()
-
-        if release.get("draft"):
-            raise RuntimeError(
-                "正式 Release 当前是 Draft 状态，停止发布。"
-            )
-
-        return release
-
-    if response.status_code != 404:
-        response.raise_for_status()
-
-    logger.info("正式 Release 不存在，创建：%s", RELEASE_TAG)
-
-    create_url = f"{GITHUB_API}/repos/{repository}/releases"
-
-    response = api_request(
-        "POST",
-        create_url,
-        token,
-        json={
-            "tag_name": RELEASE_TAG,
-            "name": "CurseForge Mod Data",
-            "body": (
-                "CurseForge Mod 数据正式发布。\n"
-                "当前版本尚未完成切换。"
-            ),
-            "draft": False,
-            "prerelease": False,
-        },
-    )
-
-    return response.json()
-
-
-def upload_asset(
-    release: dict[str, Any],
-    file_path: Path,
-    token: str,
-) -> dict[str, Any]:
-    upload_url = release.get("upload_url")
-
-    if not isinstance(upload_url, str):
-        raise RuntimeError("Release 缺少 upload_url。")
-
-    # GitHub 返回的 upload_url 通常带有 {?name,label} 模板。
-    upload_url = upload_url.split("{", 1)[0]
-
-    url = upload_url + "?name=" + quote(file_path.name, safe="")
-
-    size = verify_local_asset(file_path)
-
-    logger.info(
-        "上传资产：%s（%s 字节）",
-        file_path.name,
-        size,
-    )
-
-    with file_path.open("rb") as file:
-        response = requests.post(
-            url,
-            headers={
-                **github_headers(token),
-                "Content-Type": "application/json",
-                "Content-Length": str(size),
-            },
-            data=file,
-            timeout=(15, 600),
-        )
-
-    response.raise_for_status()
-    result = response.json()
-
-    if result.get("name") != file_path.name:
-        raise RuntimeError(
-            f"GitHub 返回的资产名称不匹配：{file_path.name}"
-        )
-
-    if result.get("size") != size:
-        raise RuntimeError(
-            f"GitHub 返回的资产大小不匹配：{file_path.name}"
-        )
-
-    expected_hash = sha256_file(file_path)
-    remote_digest = result.get("digest")
-
-    # GitHub 提供 digest 时进行比对。
-    if remote_digest:
-        expected_digest = f"sha256:{expected_hash}"
-
-        if remote_digest.lower() != expected_digest.lower():
-            raise RuntimeError(
-                f"GitHub 返回的 SHA-256 不匹配：{file_path.name}"
-            )
-
-    logger.info("上传成功：%s", file_path.name)
-    return result
-
-
-def list_release_assets(
-    repository: str,
-    release_id: int,
-    token: str,
-) -> list[dict[str, Any]]:
-    url = (
-        f"{GITHUB_API}/repos/{repository}"
-        f"/releases/{release_id}/assets"
-    )
-
-    assets: list[dict[str, Any]] = []
-
-    while url:
-        response = api_request("GET", url, token)
-        page = response.json()
-
-        if not isinstance(page, list):
-            raise RuntimeError("GitHub 资产列表响应无效。")
-
-        assets.extend(page)
-
-        # 解析 Link 响应头中的下一页地址。
-        url = None
-        link_header = response.headers.get("Link", "")
-
-        for part in link_header.split(","):
-            if 'rel="next"' in part:
-                match = re.search(r"<([^>]+)>", part)
-                if match:
-                    url = match.group(1)
-                break
-
-    return assets
-
-
-def switch_manifest_pointer(
-    repository: str,
-    release: dict[str, Any],
-    manifest_name: str,
-    token: str,
-) -> dict[str, Any]:
-    release_id = release.get("id")
-
-    if not isinstance(release_id, int):
-        raise RuntimeError("Release ID 无效。")
-
-    body = release.get("body") or ""
-
-    pointer_line = f"CURSEFORGE_DATA_MANIFEST={manifest_name}"
-
-    pattern = re.compile(
-        r"(?m)^CURSEFORGE_DATA_MANIFEST=.*$"
-    )
-
-    if pattern.search(body):
-        new_body = pattern.sub(pointer_line, body)
+    release_url = f"{API}/repos/{repo}/releases/tags/{TAG}"
+    get = requests.get(release_url, headers=headers(), timeout=60)
+    if get.status_code == 404:
+        # A failed first publication may have left a draft; find and reuse it.
+        listing = req("GET", f"{API}/repos/{repo}/releases?per_page=100").json()
+        release = next((x for x in listing if x.get("tag_name") == TAG and x.get("draft")), None)
+        if release is None:
+            release = req("POST", f"{API}/repos/{repo}/releases",
+                json={"tag_name": TAG, "name": "CurseForge Mods Data", "draft": True, "body": ""}).json()
     else:
-        new_body = body.rstrip() + "\n\n" + pointer_line + "\n"
+        get.raise_for_status()
+        release = get.json()
 
-    url = (
-        f"{GITHUB_API}/repos/{repository}"
-        f"/releases/{release_id}"
-    )
-
-    response = api_request(
-        "PATCH",
-        url,
-        token,
-        json={"body": new_body},
-    )
-
-    updated_release = response.json()
-
-    if pointer_line not in (updated_release.get("body") or ""):
-        raise RuntimeError("正式 manifest 指针更新后校验失败。")
-
-    logger.info("正式版本指针已切换：%s", manifest_name)
-    return updated_release
-
-
-def is_managed_asset(name: str) -> bool:
-    return (
-        name.startswith("manifest-v")
-        or name.startswith("mods_index-v")
-        or re.fullmatch(r"mods_.+_\d{5}\.json", name) is not None
-    )
-
-
-def cleanup_old_assets(
-    repository: str,
-    release: dict[str, Any],
-    current_names: set[str],
-    token: str,
-) -> None:
-    """只在指针切换成功后清理旧版本管理资产。"""
     release_id = release["id"]
-
-    assets = list_release_assets(
-        repository,
-        release_id,
-        token,
-    )
-
-    for asset in assets:
-        name = asset.get("name")
-        asset_id = asset.get("id")
-
-        if not isinstance(name, str) or not isinstance(asset_id, int):
-            continue
-
-        if name in current_names:
-            continue
-
-        if not is_managed_asset(name):
-            continue
-
-        url = (
-            f"{GITHUB_API}/repos/{repository}"
-            f"/releases/assets/{asset_id}"
-        )
-
-        try:
-            api_request("DELETE", url, token)
-            logger.info("已清理旧资产：%s", name)
-        except requests.RequestException:
-            # 新版本指针已经切换，清理失败不应让本次发布回滚。
-            logger.exception("旧资产清理失败，保留待下次清理：%s", name)
-
-
-def save_progress(status: str, **details: Any) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-
-    value = {
-        "status": status,
-        "updated_at": utc_now(),
-        **details,
-    }
-
-    temporary = PROGRESS_FILE.with_name(
-        PROGRESS_FILE.name + ".tmp"
-    )
-
-    with temporary.open("w", encoding="utf-8") as file:
-        json.dump(value, file, ensure_ascii=False, indent=2)
-        file.write("\n")
-
-    temporary.replace(PROGRESS_FILE)
-
-
-def main() -> None:
-    repository, token = get_environment()
-
-    save_progress(
-        "running",
-        mode="publish",
-        started_at=utc_now(),
-    )
-
-    try:
-        version = make_version()
-
-        logger.info("本次发布版本：%s", version)
-
-        manifest_path, upload_files, manifest_name = (
-            prepare_versioned_assets(version)
-        )
-
-        current_names = {
-            file_path.name for file_path in upload_files
-        }
-
-        release = get_or_create_release(repository, token)
-        release_id = release.get("id")
-
-        if not isinstance(release_id, int):
-            raise RuntimeError("无法取得正式 Release ID。")
-
-        # 防止同名资产导致上传失败或误覆盖。
-        existing_assets = list_release_assets(
-            repository,
-            release_id,
-            token,
-        )
-
-        existing_names = {
-            asset.get("name")
-            for asset in existing_assets
-            if isinstance(asset, dict)
-        }
-
-        conflicts = current_names.intersection(existing_names)
-
-        if conflicts:
-            raise RuntimeError(
-                "发现同名资产，停止发布以避免覆盖："
-                + ", ".join(sorted(conflicts))
+    upload_url = release["upload_url"].split("{")[0]
+    uploaded_names = set()
+    for path in upload_files:
+        with path.open("rb") as f:
+            response = requests.post(
+                upload_url, params={"name": path.name},
+                headers={**headers(), "Content-Type": "application/octet-stream"},
+                data=f, timeout=900
             )
+        response.raise_for_status()
+        uploaded_names.add(path.name)
 
-        # 先上传所有数据分片、索引和 manifest。
-        for file_path in upload_files:
-            upload_asset(release, file_path, token)
+    # Verify the assets against the exact release ID (works for drafts too).
+    refreshed = req("GET", f"{API}/repos/{repo}/releases/{release_id}").json()
+    remote = {a["name"]: a for a in refreshed.get("assets", [])}
+    for path in upload_files:
+        if path.name not in remote or remote[path.name]["size"] != path.stat().st_size:
+            raise RuntimeError(f"Remote asset verification failed: {path.name}")
 
-        # 上传完成后，重新读取远端资产清单。
-        uploaded_assets = list_release_assets(
-            repository,
-            release_id,
-            token,
-        )
+    # Switch the pointer only after every new asset has been uploaded and verified.
+    body = (refreshed.get("body") or "").splitlines()
+    body = [line for line in body if not line.startswith("CURSEFORGE_DATA_MANIFEST=")]
+    body.append(f"CURSEFORGE_DATA_MANIFEST={manifest_name}")
+    req("PATCH", f"{API}/repos/{repo}/releases/{release_id}",
+        json={"body": "\n".join(body), "draft": False})
 
-        uploaded_names = {
-            asset.get("name")
-            for asset in uploaded_assets
-            if isinstance(asset, dict)
-        }
-
-        missing = current_names - uploaded_names
-
-        if missing:
-            raise RuntimeError(
-                "远端资产检查失败，缺少："
-                + ", ".join(sorted(missing))
-            )
-
-        # 只有全部新资产上传完成后才切换正式指针。
-        updated_release = switch_manifest_pointer(
-            repository,
-            release,
-            manifest_name,
-            token,
-        )
-
-        # 指针切换成功后，才清理旧版本。
-        cleanup_old_assets(
-            repository,
-            updated_release,
-            current_names,
-            token,
-        )
-
-        save_progress(
-            "success",
-            mode="publish",
-            completed_at=utc_now(),
-            version=version,
-            manifest=manifest_name,
-            total_assets=len(upload_files),
-        )
-
-        logger.info("正式 Release 发布完成。")
-
-    except Exception as exc:
-        logger.exception("正式 Release 发布失败。")
-
-        save_progress(
-            "failed",
-            mode="publish",
-            failed_at=utc_now(),
-            error=str(exc),
-        )
-        raise
-
-
+    # Delete previous managed assets only after the pointer has switched.
+    refreshed = req("GET", f"{API}/repos/{repo}/releases/{release_id}").json()
+    for asset in refreshed.get("assets", []):
+        if MANAGED.match(asset["name"]) and asset["name"] not in uploaded_names:
+            req("DELETE", f"{API}/repos/{repo}/releases/assets/{asset['id']}")
+    print(f"Published {version}: {len(assets)} shards, {source_manifest['total_mods']} mods.")
 if __name__ == "__main__":
     main()
