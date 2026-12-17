@@ -1,169 +1,165 @@
 
+from __future__ import annotations
+
+import logging
 import sys
 from pathlib import Path
-
-ROOT_DIR = Path(__file__).resolve().parent
-
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+from typing import Any
 
 from sync_common import (
-    calculate_file_size,
-    calculate_sha256,
+    GAME_ID,
     iter_json_records,
     load_json,
     save_json,
     utc_now,
 )
 
+ROOT_DIR = Path(__file__).resolve().parent
+RELEASE_DIR = ROOT_DIR / "work" / "release"
 
-NEW_DATA_DIR = ROOT_DIR / "work" / "new_data"
-INDEX_DIR = ROOT_DIR / "index"
-INDEX_FILE = INDEX_DIR / "mods_index.json"
-MANIFEST_FILE = NEW_DATA_DIR / "manifest.json"
+MANIFEST_PATH = RELEASE_DIR / "manifest.json"
+INDEX_PATH = RELEASE_DIR / "mods_index.json"
 
-
-def get_mod_id(mod):
-    mod_id = mod.get("id")
-
-    if mod_id is None:
-        raise ValueError("发现缺少 id 字段的 Mod 记录")
-
-    return str(mod_id)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(__name__)
 
 
-def build_index():
-    if not NEW_DATA_DIR.exists():
-        raise FileNotFoundError(
-            f"找不到新数据目录：{NEW_DATA_DIR}"
-        )
+def build_index() -> dict[str, Any]:
+    if not MANIFEST_PATH.is_file():
+        raise RuntimeError("找不到 work/release/manifest.json。")
 
-    if not MANIFEST_FILE.exists():
-        raise FileNotFoundError(
-            f"找不到数据清单：{MANIFEST_FILE}"
-        )
-
-    manifest = load_json(MANIFEST_FILE)
+    manifest = load_json(MANIFEST_PATH, default=None)
 
     if not isinstance(manifest, dict):
-        raise ValueError("manifest.json 格式错误")
+        raise RuntimeError("manifest.json 格式无效。")
 
-    manifest_assets = manifest.get("assets")
+    if manifest.get("game_id") != GAME_ID:
+        raise RuntimeError("manifest 中的 game_id 与配置不一致。")
 
-    if not isinstance(manifest_assets, list) or not manifest_assets:
-        raise ValueError("manifest.json 中没有有效的分片列表")
+    assets = manifest.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise RuntimeError("manifest 中没有有效的数据分片列表。")
 
-    assets = []
-    mod_locations = {}
-    total_records = 0
+    mod_to_asset: dict[str, str] = {}
+    verified_total = 0
 
-    for asset in manifest_assets:
-        asset_name = asset.get("name")
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise RuntimeError("manifest 的 assets 中存在无效项目。")
 
-        if not asset_name:
-            raise ValueError("manifest 分片缺少 name")
-
-        # 防止 manifest 中的路径指向数据目录之外。
-        if Path(asset_name).name != asset_name:
-            raise ValueError(f"非法分片文件名：{asset_name}")
-
-        asset_path = NEW_DATA_DIR / asset_name
-
-        if not asset_path.is_file():
-            raise FileNotFoundError(
-                f"找不到分片文件：{asset_path}"
-            )
-
-        actual_size = calculate_file_size(asset_path)
-        actual_sha256 = calculate_sha256(asset_path)
-
-        if actual_size >= 2 * 1024 * 1024 * 1024:
-            raise ValueError(
-                f"分片超过 2 GiB 限制：{asset_name}"
-            )
-
-        expected_size = asset.get("size")
-        expected_sha256 = asset.get("sha256")
-
-        if expected_size is not None and actual_size != expected_size:
-            raise ValueError(
-                f"分片大小与 manifest 不一致：{asset_name}"
-            )
-
-        if expected_sha256 and actual_sha256 != expected_sha256:
-            raise ValueError(
-                f"分片 SHA256 与 manifest 不一致：{asset_name}"
-            )
-
-        asset_count = 0
-
-        for mod in iter_json_records(asset_path):
-            if not isinstance(mod, dict):
-                raise ValueError(
-                    f"分片中存在非对象记录：{asset_name}"
-                )
-
-            mod_id = get_mod_id(mod)
-
-            if mod_id in mod_locations:
-                raise ValueError(
-                    f"发现重复 Mod ID：{mod_id}"
-                )
-
-            mod_locations[mod_id] = asset_name
-            asset_count += 1
-
+        filename = asset.get("name")
         expected_count = asset.get("count")
 
-        if expected_count is not None and asset_count != expected_count:
-            raise ValueError(
-                f"分片记录数量与 manifest 不一致：{asset_name}"
+        if not isinstance(filename, str) or not filename:
+            raise RuntimeError("分片名称无效。")
+
+        if (
+            isinstance(expected_count, bool)
+            or not isinstance(expected_count, int)
+            or expected_count < 0
+        ):
+            raise RuntimeError(f"{filename} 的 count 无效。")
+
+        file_path = RELEASE_DIR / filename
+
+        if not file_path.is_file():
+            raise RuntimeError(f"数据分片不存在：{filename}")
+
+        actual_count = 0
+
+        for record in iter_json_records(file_path):
+            mod_id = record.get("id")
+
+            if isinstance(mod_id, bool) or not isinstance(mod_id, int):
+                raise RuntimeError(f"{filename} 中存在无效 Mod ID。")
+
+            key = str(mod_id)
+
+            if key in mod_to_asset:
+                raise RuntimeError(f"发现重复 Mod ID：{mod_id}")
+
+            mod_to_asset[key] = filename
+            actual_count += 1
+
+        if actual_count != expected_count:
+            raise RuntimeError(
+                f"{filename} 记录数不匹配："
+                f"manifest={expected_count}，实际={actual_count}"
             )
 
-        total_records += asset_count
+        verified_total += actual_count
+        logger.info("已索引 %s：%s 条", filename, actual_count)
 
-        assets.append({
-            "name": asset_name,
-            "size": actual_size,
-            "count": asset_count,
-            "sha256": actual_sha256,
-        })
-
-    expected_total = manifest.get("total_mods")
-
-    if expected_total is not None and total_records != expected_total:
-        raise ValueError(
-            "索引记录总数与 manifest 中的 total_mods 不一致"
+    if verified_total != manifest.get("total_mods"):
+        raise RuntimeError(
+            "索引扫描总记录数与 manifest.total_mods 不一致。"
         )
 
-    if len(mod_locations) != total_records:
-        raise ValueError("索引中存在重复 Mod ID")
-
-    result = {
+    index = {
         "schema_version": 1,
         "source": "CurseForge API",
-        "game_id": manifest.get("game_id"),
+        "game_id": GAME_ID,
         "generated_at": utc_now(),
         "data_generated_at": manifest.get("generated_at"),
         "mode": manifest.get("mode"),
-        "total_mods": total_records,
+        "total_mods": verified_total,
         "total_assets": len(assets),
         "assets": assets,
-        "mods": mod_locations,
+        "mods": mod_to_asset,
     }
 
-    INDEX_DIR.mkdir(parents=True, exist_ok=True)
-    save_json(INDEX_FILE, result)
-
-    print(f"索引生成成功：{INDEX_FILE}")
-    print(f"Mod 总数：{total_records}")
-    print(f"数据分片数：{len(assets)}")
-    print(f"索引大小：{calculate_file_size(INDEX_FILE)} bytes")
-    print(f"索引 SHA256：{calculate_sha256(INDEX_FILE)}")
+    return index
 
 
-def main():
-    build_index()
+def main() -> None:
+    if not RELEASE_DIR.is_dir():
+        raise RuntimeError(f"发布目录不存在：{RELEASE_DIR}")
+
+    index = build_index()
+    save_json(INDEX_PATH, index)
+
+    if not INDEX_PATH.is_file() or INDEX_PATH.stat().st_size == 0:
+        raise RuntimeError("mods_index.json 写入失败。")
+
+    # 更新 manifest，让发布程序能够知道索引文件及其校验信息。
+    manifest = load_json(MANIFEST_PATH, default=None)
+
+    if not isinstance(manifest, dict):
+        raise RuntimeError("重新读取 manifest.json 失败。")
+
+    import hashlib
+
+    index_hash = hashlib.sha256(INDEX_PATH.read_bytes()).hexdigest()
+    index_size = INDEX_PATH.stat().st_size
+
+    manifest["index"] = {
+        "name": INDEX_PATH.name,
+        "size": index_size,
+        "sha256": index_hash,
+        "total_mods": index["total_mods"],
+    }
+
+    save_json(MANIFEST_PATH, manifest)
+
+    # 回读索引，检查基本结构和数量。
+    saved_index = load_json(INDEX_PATH, default=None)
+
+    if not isinstance(saved_index, dict):
+        raise RuntimeError("索引文件无法重新解析。")
+
+    if len(saved_index.get("mods", {})) != index["total_mods"]:
+        raise RuntimeError("索引 Mod 数量校验失败。")
+
+    logger.info(
+        "索引生成完成：%s 条 Mod，%s 个分片，文件大小 %s 字节。",
+        index["total_mods"],
+        index["total_assets"],
+        index_size,
+    )
 
 
 if __name__ == "__main__":
