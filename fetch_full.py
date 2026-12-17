@@ -1,93 +1,52 @@
-import os
-import json
-import time
-import requests
+from datetime import datetime, timezone
+from pathlib import Path
+import shutil
 
-API_KEY = os.getenv("CF_API_KEY")
-GAME_ID = 432
-PAGE_SIZE = 50
-MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024
-
-DATA_DIR = "data"
-STATE_FILE = "state/progress.json"
-
-os.makedirs(DATA_DIR, exist_ok=True)
-os.makedirs("state", exist_ok=True)
-
-
-def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {"last_update": "1970-01-01T00:00:00Z", "file_index": 1}
-    with open(STATE_FILE, "r", encoding="utf8") as f:
-        return json.load(f)
-
-
-def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf8") as f:
-        json.dump(state, f)
-
-
-def get_current_file(file_index):
-    filename = f"mods-{file_index:03d}.json"
-    path = os.path.join(DATA_DIR, filename)
-
-    if not os.path.exists(path):
-        with open(path, "w", encoding="utf8") as f:
-            f.write("[\n")
-        return path
-
-    if os.path.getsize(path) >= MAX_FILE_SIZE:
-        file_index += 1
-        new_filename = f"mods-{file_index:03d}.json"
-        new_path = os.path.join(DATA_DIR, new_filename)
-        with open(new_path, "w", encoding="utf8") as f:
-            f.write("[\n")
-        return new_path
-
-    return path
-
-
-def append_to_json(path, obj):
-    with open(path, "a", encoding="utf8") as f:
-        json.dump(obj, f, ensure_ascii=False)
-        f.write(",\n")
-
-
-def fetch_page(index):
-    url = f"https://api.curseforge.com/v1/mods/search?gameId={GAME_ID}&index={index}&pageSize={PAGE_SIZE}"
-    headers = {"x-api-key": API_KEY}
-
-    r = requests.get(url, headers=headers)
-
-    if r.status_code in (429, 403):
-        print("⚠ 限速触发，等待 60 分钟…")
-        time.sleep(3600)
-        return fetch_page(index)
-
-    r.raise_for_status()
-    return r.json()["data"]
+from sync_common import (
+    PAGE_SIZE, JsonArrayChunkWriter, atomic_save_state, fetch_page,
+    format_datetime,
+)
 
 
 def main():
-    state = load_state()
-    index = 0
+    data_dir = Path("data")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    # A full initialization must not mix with any stale local files.
+    for old_file in data_dir.glob("mods-*.json"):
+        old_file.unlink()
 
-    while True:
-        print(f"全量抓取 index={index}")
-        data = fetch_page(index)
+    latest = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    total = 0
+    page_index = 0
 
-        if not data:
-            break
+    with JsonArrayChunkWriter(directory=data_dir, prefix="mods") as writer:
+        while True:
+            print(f"Full fetch: index={page_index}")
+            records = fetch_page(page_index)
+            if not records:
+                break
 
-        path = get_current_file(state["file_index"])
+            for mod in records:
+                writer.write(mod)
+                modified = mod.get("dateModified")
+                if modified:
+                    parsed = datetime.fromisoformat(modified.replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    parsed = parsed.astimezone(timezone.utc)
+                    latest = max(latest, parsed)
+                total += 1
 
-        for mod in data:
-            append_to_json(path, mod)
+            if len(records) < PAGE_SIZE:
+                break
+            page_index += PAGE_SIZE
 
-        index += PAGE_SIZE
-        time.sleep(1)
-
-    print("全量抓取完成！")
+    atomic_save_state({
+        "last_update": format_datetime(latest),
+        "total_records_seen": total,
+        "initialized_at": format_datetime(datetime.now(timezone.utc)),
+    })
+    print(f"Full fetch completed: {total} records.")
 
 
 if __name__ == "__main__":
