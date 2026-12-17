@@ -1,222 +1,189 @@
 
-from __future__ import annotations
-
-import logging
-import sys
 from pathlib import Path
-from typing import Any
+import sys
+import traceback
 
 from sync_common import (
     GAME_ID,
-    PAGE_SIZE,
-    clean_directory,
-    fetch_all_pages,
-    get_mod_id,
-    iter_json_records,
-    save_json,
-    save_progress,
+    iter_released_mods_desc,
+    load_json,
+    load_all_mods,
+    parse_api_datetime,
     utc_now,
-    verify_file,
-    write_chunks,
+    utc_iso,
+    write_mod_chunks,
+    save_json,
+    get_mod_id,
 )
+
 
 ROOT_DIR = Path(__file__).resolve().parent
+
 DATA_DIR = ROOT_DIR / "data"
-WORK_DIR = ROOT_DIR / "work"
-NEW_DATA_DIR = WORK_DIR / "new_data"
-STATE_DIR = ROOT_DIR / "state"
-PROGRESS_FILE = STATE_DIR / "progress.json"
+NEW_DATA_DIR = ROOT_DIR / "work" / "new_data"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
-logger = logging.getLogger(__name__)
+OLD_MANIFEST_PATH = DATA_DIR / "manifest.json"
 
 
-def load_previous_records() -> dict[int, dict[str, Any]]:
-    """读取已恢复的旧分片，并按 Mod ID 建立记录表。"""
-    if not DATA_DIR.is_dir():
+def load_previous_manifest():
+    if not OLD_MANIFEST_PATH.is_file():
         raise RuntimeError(
-            f"旧数据目录不存在：{DATA_DIR}。"
-            "请先运行 restore_release.py；如果没有正式 Release，应运行 fetch_full.py。"
+            "找不到旧 Manifest，无法执行增量抓取。"
         )
 
-    chunk_files = sorted(DATA_DIR.glob("mods_*.json"))
-    if not chunk_files:
+    manifest = load_json(OLD_MANIFEST_PATH)
+
+    if not isinstance(manifest, dict):
+        raise RuntimeError("旧 Manifest 格式错误。")
+
+    watermark = manifest.get("incremental_watermark")
+
+    if not watermark:
         raise RuntimeError(
-            f"旧数据目录中没有 mods_*.json：{DATA_DIR}。"
-            "不能将空数据当作增量更新成功。"
+            "旧 Manifest 缺少 incremental_watermark。"
+            "请先完成一次新的完整抓取。"
         )
 
-    records: dict[int, dict[str, Any]] = {}
+    parsed = parse_api_datetime(watermark)
 
-    for file_path in chunk_files:
-        logger.info("读取旧数据：%s", file_path.name)
-
-        for record in iter_json_records(file_path):
-            mod_id = get_mod_id(record)
-
-            if mod_id in records:
-                raise RuntimeError(
-                    f"旧数据存在重复 Mod ID：{mod_id}，文件：{file_path.name}"
-                )
-
-            records[mod_id] = record
-
-    if not records:
-        raise RuntimeError("旧数据分片中没有任何 Mod 记录。")
-
-    logger.info("旧数据读取完成：%s 条", len(records))
-    return records
-
-
-def fetch_and_merge(
-    previous_records: dict[int, dict[str, Any]],
-) -> tuple[dict[int, dict[str, Any]], int]:
-    """扫描全部 API 分页，新记录覆盖旧记录，旧记录不会因 API 缺失而删除。"""
-    merged = previous_records
-    seen_api_ids: set[int] = set()
-    fetched_count = 0
-
-    for record in fetch_all_pages():
-        mod_id = get_mod_id(record)
-
-        if mod_id in seen_api_ids:
-            raise RuntimeError(f"API 返回重复 Mod ID：{mod_id}")
-
-        seen_api_ids.add(mod_id)
-        merged[mod_id] = record
-        fetched_count += 1
-
-        if fetched_count % 1000 == 0:
-            logger.info("API 已扫描 %s 条记录", fetched_count)
-
-    if fetched_count == 0:
+    if parsed is None:
         raise RuntimeError(
-            "API 扫描结果为空，停止发布，避免将异常响应当作成功更新。"
+            f"旧水位线格式错误：{watermark}"
         )
 
-    return merged, fetched_count
+    return manifest, parsed
 
 
-def verify_generated_assets(assets: list[dict[str, Any]]) -> None:
-    """重新验证生成的分片文件及记录数量。"""
-    verified_total = 0
-    verified_ids: set[int] = set()
+def main():
+    print("开始增量搜索……")
 
-    for asset in assets:
-        file_path = NEW_DATA_DIR / asset["name"]
+    old_manifest, old_watermark = load_previous_manifest()
 
-        if not verify_file(
-            file_path,
-            expected_size=asset["size"],
-            expected_sha256=asset["sha256"],
-        ):
-            raise RuntimeError(f"分片完整性校验失败：{file_path.name}")
+    # 使用旧数据建立 ID 集合。
+    existing_mods = load_all_mods(DATA_DIR)
 
-        count = 0
-        for record in iter_json_records(file_path):
-            mod_id = get_mod_id(record)
+    existing_by_id = {
+        get_mod_id(mod): mod
+        for mod in existing_mods
+    }
 
-            if mod_id in verified_ids:
-                raise RuntimeError(f"生成的数据中存在重复 Mod ID：{mod_id}")
+    existing_ids = set(existing_by_id)
 
-            verified_ids.add(mod_id)
-            count += 1
+    print(f"旧数据 Mod 数量：{len(existing_ids)}")
+    print(f"旧水位线：{utc_iso(old_watermark)}")
 
-        if count != asset["count"]:
-            raise RuntimeError(
-                f"{file_path.name} 记录数不匹配："
-                f"预期 {asset['count']}，实际 {count}"
+    # 记录本轮开始时间，作为待提交的新水位线。
+    sync_started_at = utc_now()
+    pending_watermark = utc_iso(sync_started_at)
+
+    new_mods = []
+
+    scanned = 0
+    stopped_at_boundary = False
+
+    for mod in iter_released_mods_desc():
+        scanned += 1
+
+        released_at = parse_api_datetime(
+            mod.get("dateReleased")
+        )
+
+        # 没有有效发布时间的记录不能可靠地参与时间比较。
+        # 不将其加入本轮新增数据，避免错误推进水位线。
+        if released_at is None:
+            continue
+
+        # 已经进入旧时间范围，停止后续搜索。
+        if released_at < old_watermark:
+            stopped_at_boundary = True
+            print(
+                "已到达旧发布时间边界，停止搜索。"
+            )
+            break
+
+        mod_id = get_mod_id(mod)
+
+        # 包含边界时间的记录，但通过 ID 排除已有 Mod。
+        if mod_id not in existing_ids:
+            new_mods.append(mod)
+            existing_ids.add(mod_id)
+
+        if scanned % 500 == 0:
+            print(
+                f"已检查 {scanned} 条搜索结果，"
+                f"发现 {len(new_mods)} 个新 Mod。"
             )
 
-        verified_total += count
-        logger.info("分片校验通过：%s（%s 条）", file_path.name, count)
+    if not stopped_at_boundary:
+        print(
+            "警告：本轮搜索没有遇到旧时间边界。"
+            "请检查搜索结果是否达到 API 分页上限。"
+        )
 
-    if verified_total != len(verified_ids):
-        raise RuntimeError("分片总记录数与唯一 Mod ID 数量不一致。")
+    print(f"本轮搜索结果：{scanned}")
+    print(f"新增 Mod：{len(new_mods)}")
 
+    # 旧数据和新增数据合并。
+    merged_mods = list(existing_by_id.values())
+    merged_mods.extend(new_mods)
 
-def main() -> None:
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-
-    save_progress(
-        PROGRESS_FILE,
-        "running",
-        mode="incremental",
-        started_at=utc_now(),
+    # 写入独立的新发布目录，不直接覆盖旧 Release。
+    assets = write_mod_chunks(
+        merged_mods,
+        NEW_DATA_DIR,
     )
 
-    try:
-        # 只清理本次输出目录，不修改 restore_release.py 恢复的旧数据。
-        clean_directory(NEW_DATA_DIR)
-
-        previous_records = load_previous_records()
-        previous_count = len(previous_records)
-
-        merged_records, fetched_count = fetch_and_merge(previous_records)
-
-        logger.info(
-            "合并完成：旧数据 %s 条，API 本次返回 %s 条，合并后 %s 条",
-            previous_count,
-            fetched_count,
-            len(merged_records),
+    if not assets:
+        raise RuntimeError(
+            "增量数据没有生成有效分片。"
         )
 
-        assets = write_chunks(merged_records.values(), NEW_DATA_DIR)
+    manifest = dict(old_manifest)
 
-        if not assets:
-            raise RuntimeError("没有生成任何数据分片。")
+    manifest.update({
+        "schema_version": 1,
+        "source": "CurseForge",
+        "game_id": GAME_ID,
+        "mode": "incremental",
+        "generated_at": utc_iso(),
 
-        verify_generated_assets(assets)
+        "total_mods": len(merged_mods),
+        "total_assets": len(assets),
+        "assets": assets,
 
-        manifest = {
-            "schema_version": 1,
-            "source": "CurseForge API",
-            "game_id": GAME_ID,
-            "generated_at": utc_now(),
-            "mode": "incremental",
-            "page_size": PAGE_SIZE,
-            "previous_total_mods": previous_count,
-            "fetched_api_mods": fetched_count,
-            "total_mods": len(merged_records),
-            "total_assets": len(assets),
-            "assets": assets,
-        }
+        # 正式水位线保持不变。
+        "incremental_watermark": utc_iso(old_watermark),
 
-        manifest_path = NEW_DATA_DIR / "manifest.json"
-        save_json(manifest_path, manifest)
+        # 新水位线等待正式发布成功后再提交。
+        "pending_incremental_watermark": pending_watermark,
 
-        if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
-            raise RuntimeError("manifest.json 写入失败或文件为空。")
+        "last_incremental_started_at": pending_watermark,
+        "last_incremental_scanned": scanned,
+        "last_incremental_added": len(new_mods),
+        "last_incremental_reached_boundary": stopped_at_boundary,
+    })
 
-        save_progress(
-            PROGRESS_FILE,
-            "success",
-            mode="incremental",
-            completed_at=utc_now(),
-            previous_total_mods=previous_count,
-            fetched_api_mods=fetched_count,
-            total_mods=len(merged_records),
-            total_assets=len(assets),
-        )
+    save_json(
+        NEW_DATA_DIR / "manifest.json",
+        manifest,
+    )
 
-        logger.info("增量更新完成。")
-
-    except Exception as exc:
-        logger.exception("增量更新失败。")
-        save_progress(
-            PROGRESS_FILE,
-            "failed",
-            mode="incremental",
-            failed_at=utc_now(),
-            error=str(exc),
-        )
-        raise
+    print("增量数据生成完成。")
+    print(f"合并后 Mod 总数：{len(merged_mods)}")
+    print(f"新增 Mod：{len(new_mods)}")
+    print(f"旧水位线：{utc_iso(old_watermark)}")
+    print(f"待提交新水位线：{pending_watermark}")
+    print(f"输出目录：{NEW_DATA_DIR}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+
+    except Exception as exc:
+        print(
+            f"增量抓取失败：{exc}",
+            file=sys.stderr,
+        )
+        traceback.print_exc()
+        sys.exit(1)
