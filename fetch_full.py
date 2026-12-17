@@ -1,114 +1,115 @@
 
-import os
-import time
+from __future__ import annotations
+
+import json
+import sys
 from pathlib import Path
 
 from sync_common import (
-    GAME_ID,
-    PAGE_SIZE,
-    request_mods_page,
-    write_json_array,
-    save_progress,
-    utc_now,
+    fetch_all_pages,
+    deduplicate_mods,
+    write_chunks,
+    data_hash,
 )
 
-OUTPUT_DIR = Path("data")
-STATE_FILE = Path("state/progress.json")
 
-# 每次成功请求后等待 1 秒
-REQUEST_INTERVAL = 1.0
+ROOT_DIR = Path(__file__).resolve().parent
 
-# 每个数据分片的目标大小
-CHUNK_SIZE = 1_800 * 1024 * 1024
+DATA_DIR = ROOT_DIR / "data"
+STATE_DIR = ROOT_DIR / "state"
+
+MANIFEST_PATH = STATE_DIR / "manifest.json"
+PROGRESS_PATH = STATE_DIR / "progress.json"
 
 
-def fetch_full():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+def main():
+    print("Starting full CurseForge data fetch...")
 
-    all_mods = []
-    index = 0
-    chunk_number = 1
-    chunk_size = 0
-    total_count = None
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
 
-    while True:
-        print(f"Fetching page: index={index}")
+    mods = []
+    seen_ids = set()
 
-        result = request_mods_page(
-            game_id=GAME_ID,
-            index=index,
-            page_size=PAGE_SIZE,
-        )
+    page_count = 0
 
-        mods = result.get("data", [])
-        pagination = result.get("pagination", {})
+    for mod in fetch_all_pages():
+        mod_id = mod.get("id")
 
-        if total_count is None:
-            total_count = pagination.get("totalCount")
+        if mod_id is None:
+            continue
 
-        if not mods:
-            break
+        key = str(mod_id)
 
-        for mod in mods:
-            all_mods.append(mod)
+        if key in seen_ids:
+            continue
 
-        index += len(mods)
+        seen_ids.add(key)
+        mods.append(mod)
 
-        print(
-            f"Fetched {index}"
-            + (f" / {total_count}" if total_count is not None else "")
-        )
+        if len(mods) % 1000 == 0:
+            print(f"Fetched {len(mods)} mods")
 
-        # 达到分片大小时写入文件
-        current_size = sum(
-            len(str(mod)) for mod in all_mods
-        )
-
-        if current_size >= CHUNK_SIZE:
-            output_file = OUTPUT_DIR / (
-                f"mods_{chunk_number:05d}.json"
-            )
-
-            write_json_array(output_file, all_mods)
-
-            print(f"Saved: {output_file}")
-
-            all_mods.clear()
-            chunk_number += 1
-
-        # 只有还有下一页时才等待
-        if len(mods) < PAGE_SIZE:
-            break
-
-        time.sleep(REQUEST_INTERVAL)
-
-    # 保存剩余数据
-    if all_mods:
-        output_file = OUTPUT_DIR / (
-            f"mods_{chunk_number:05d}.json"
-        )
-
-        write_json_array(output_file, all_mods)
-        print(f"Saved: {output_file}")
-
-    if total_count is not None and index < total_count:
+    if not mods:
         raise RuntimeError(
-            f"Incomplete fetch: fetched {index}, "
-            f"expected {total_count}"
+            "No mods were fetched. Refusing to publish empty data."
         )
 
-    # 全量抓取成功后更新进度
-    save_progress(
-        STATE_FILE,
-        {
-            "last_update": utc_now(),
-            "last_index": index,
-            "game_id": GAME_ID,
-        },
+    mods = deduplicate_mods(mods)
+
+    print(f"Total unique mods: {len(mods)}")
+
+    manifest_entries = write_chunks(
+        mods,
+        DATA_DIR,
     )
 
-    print(f"Full fetch completed: {index} mods")
+    manifest = {
+        "schema_version": 1,
+        "source": "CurseForge API",
+        "game_id": 432,
+        "total_mods": len(mods),
+        "total_assets": len(manifest_entries),
+        "assets": manifest_entries,
+        "data_hash": data_hash(mods),
+    }
+
+    with MANIFEST_PATH.open(
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(
+            manifest,
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    progress = {
+        "mode": "full",
+        "completed": True,
+        "total_mods": len(mods),
+    }
+
+    with PROGRESS_PATH.open(
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(
+            progress,
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    print("Full fetch completed successfully.")
+    print(f"Mods: {len(mods)}")
+    print(f"Assets: {len(manifest_entries)}")
 
 
 if __name__ == "__main__":
-    fetch_full()
+    try:
+        main()
+    except Exception as exc:
+        print(f"FULL FETCH FAILED: {exc}", file=sys.stderr)
+        raise
