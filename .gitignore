@@ -221,3 +221,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# CurseForge Release-only data storage
+
+# Restored Release data
+data/
+
+# Temporary processing and Release staging
+work/
+
+# Runtime state and progress
+state/
+
+# Generated Mod index
+index/mods_index.json
+
+# Temporary files
+*.tmp
+*.part
