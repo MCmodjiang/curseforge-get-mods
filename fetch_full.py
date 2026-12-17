@@ -1,53 +1,114 @@
-from datetime import datetime, timezone
+
+import os
+import time
 from pathlib import Path
-import shutil
 
 from sync_common import (
-    PAGE_SIZE, JsonArrayChunkWriter, atomic_save_state, fetch_page,
-    format_datetime,
+    GAME_ID,
+    PAGE_SIZE,
+    request_mods_page,
+    write_json_array,
+    save_progress,
+    utc_now,
 )
 
+OUTPUT_DIR = Path("data")
+STATE_FILE = Path("state/progress.json")
 
-def main():
-    data_dir = Path("data")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    # A full initialization must not mix with any stale local files.
-    for old_file in data_dir.glob("mods-*.json"):
-        old_file.unlink()
+# 每次成功请求后等待 1 秒
+REQUEST_INTERVAL = 1.0
 
-    latest = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    total = 0
-    page_index = 0
+# 每个数据分片的目标大小
+CHUNK_SIZE = 1_800 * 1024 * 1024
 
-    with JsonArrayChunkWriter(directory=data_dir, prefix="mods") as writer:
-        while True:
-            print(f"Full fetch: index={page_index}")
-            records = fetch_page(page_index)
-            if not records:
-                break
 
-            for mod in records:
-                writer.write(mod)
-                modified = mod.get("dateModified")
-                if modified:
-                    parsed = datetime.fromisoformat(modified.replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    parsed = parsed.astimezone(timezone.utc)
-                    latest = max(latest, parsed)
-                total += 1
+def fetch_full():
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-            if len(records) < PAGE_SIZE:
-                break
-            page_index += PAGE_SIZE
+    all_mods = []
+    index = 0
+    chunk_number = 1
+    chunk_size = 0
+    total_count = None
 
-    atomic_save_state({
-        "last_update": format_datetime(latest),
-        "total_records_seen": total,
-        "initialized_at": format_datetime(datetime.now(timezone.utc)),
-    })
-    print(f"Full fetch completed: {total} records.")
+    while True:
+        print(f"Fetching page: index={index}")
+
+        result = request_mods_page(
+            game_id=GAME_ID,
+            index=index,
+            page_size=PAGE_SIZE,
+        )
+
+        mods = result.get("data", [])
+        pagination = result.get("pagination", {})
+
+        if total_count is None:
+            total_count = pagination.get("totalCount")
+
+        if not mods:
+            break
+
+        for mod in mods:
+            all_mods.append(mod)
+
+        index += len(mods)
+
+        print(
+            f"Fetched {index}"
+            + (f" / {total_count}" if total_count is not None else "")
+        )
+
+        # 达到分片大小时写入文件
+        current_size = sum(
+            len(str(mod)) for mod in all_mods
+        )
+
+        if current_size >= CHUNK_SIZE:
+            output_file = OUTPUT_DIR / (
+                f"mods_{chunk_number:05d}.json"
+            )
+
+            write_json_array(output_file, all_mods)
+
+            print(f"Saved: {output_file}")
+
+            all_mods.clear()
+            chunk_number += 1
+
+        # 只有还有下一页时才等待
+        if len(mods) < PAGE_SIZE:
+            break
+
+        time.sleep(REQUEST_INTERVAL)
+
+    # 保存剩余数据
+    if all_mods:
+        output_file = OUTPUT_DIR / (
+            f"mods_{chunk_number:05d}.json"
+        )
+
+        write_json_array(output_file, all_mods)
+        print(f"Saved: {output_file}")
+
+    if total_count is not None and index < total_count:
+        raise RuntimeError(
+            f"Incomplete fetch: fetched {index}, "
+            f"expected {total_count}"
+        )
+
+    # 全量抓取成功后更新进度
+    save_progress(
+        STATE_FILE,
+        {
+            "last_update": utc_now(),
+            "last_index": index,
+            "game_id": GAME_ID,
+        },
+    )
+
+    print(f"Full fetch completed: {index} mods")
 
 
 if __name__ == "__main__":
-    main()
+    fetch_full()
