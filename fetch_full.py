@@ -1,167 +1,211 @@
 
-from __future__ import annotations
-
 import sys
 from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from sync_common import (
     GAME_ID,
     PAGE_SIZE,
     clean_directory,
     fetch_all_pages,
+    iter_json_records,
     save_json,
+    save_progress,
     utc_now,
+    verify_file,
     write_chunks,
 )
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-
-DATA_DIR = ROOT_DIR / "data"
-
+WORK_DIR = ROOT_DIR / "work"
+NEW_DATA_DIR = WORK_DIR / "new_data"
 STATE_DIR = ROOT_DIR / "state"
 
-MANIFEST_PATH = STATE_DIR / "manifest.json"
+PROGRESS_FILE = STATE_DIR / "progress.json"
+MANIFEST_FILE = NEW_DATA_DIR / "manifest.json"
 
-PROGRESS_PATH = STATE_DIR / "progress.json"
+
+def validated_records():
+    """
+    Stream API records while checking duplicate Mod IDs.
+    """
+
+    seen_ids = set()
+
+    for mod in fetch_all_pages():
+        mod_id = str(mod["id"])
+
+        if mod_id in seen_ids:
+            raise ValueError(
+                f"CurseForge API returned duplicate Mod ID: {mod_id}"
+            )
+
+        seen_ids.add(mod_id)
+        yield mod
+
+
+def verify_generated_assets(assets):
+    """
+    Verify each generated asset against its metadata.
+    """
+
+    verified_assets = []
+    total_records = 0
+
+    for asset in assets:
+        asset_name = asset.get("name")
+
+        if not asset_name or Path(asset_name).name != asset_name:
+            raise ValueError(
+                f"Invalid asset filename: {asset_name}"
+            )
+
+        asset_path = NEW_DATA_DIR / asset_name
+
+        result = verify_file(
+            asset_path,
+            expected_size=asset.get("size"),
+            expected_sha256=asset.get("sha256"),
+        )
+
+        actual_count = sum(
+            1 for _ in iter_json_records(asset_path)
+        )
+
+        if actual_count != asset.get("count"):
+            raise ValueError(
+                f"Asset record count mismatch: {asset_name}"
+            )
+
+        result["count"] = actual_count
+
+        verified_assets.append(result)
+        total_records += actual_count
+
+    return verified_assets, total_records
 
 
 def main():
-    print("Starting CurseForge full data fetch.")
-
-    print(f"Game ID: {GAME_ID}")
-    print(f"Page size: {PAGE_SIZE}")
-
     STATE_DIR.mkdir(
         parents=True,
-        exist_ok=True
+        exist_ok=True,
     )
 
-    save_json(
-        PROGRESS_PATH,
-        {
-            "status": "running",
-            "mode": "full",
-            "started_at": utc_now(),
-            "completed_at": None,
-            "total_mods": 0,
-            "total_assets": 0,
-        }
+    WORK_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    started_at = utc_now()
+
+    save_progress(
+        PROGRESS_FILE,
+        "running",
+        mode="full",
+        started_at=started_at,
+        message="Preparing full data fetch",
     )
 
     try:
-        # ----------------------------------------------------
-        # Fetch all records
-        # ----------------------------------------------------
+        # Only clean the new staging directory.
+        # Never clean or overwrite restored formal data.
+        clean_directory(NEW_DATA_DIR)
 
-        print("Fetching all CurseForge Mods...")
-
-        mods = fetch_all_pages()
-
-        if not mods:
-            raise RuntimeError(
-                "CurseForge returned no Mods. "
-                "Refusing to create an empty snapshot."
-            )
-
-        print(f"Fetched {len(mods)} records.")
-
-        # ----------------------------------------------------
-        # Prepare output directory
-        # ----------------------------------------------------
-
-        clean_directory(DATA_DIR)
-
-        # ----------------------------------------------------
-        # Write data chunks
-        # ----------------------------------------------------
-
-        print("Writing data chunks...")
+        save_progress(
+            PROGRESS_FILE,
+            "running",
+            mode="full",
+            started_at=started_at,
+            message="Fetching CurseForge API records",
+        )
 
         assets = write_chunks(
-            mods,
-            DATA_DIR
+            validated_records(),
+            NEW_DATA_DIR,
         )
 
-        total_mods = sum(
-            asset["count"]
-            for asset in assets
-        )
-
-        if total_mods != len(mods):
-            raise RuntimeError(
-                "Written record count does not match "
-                "the fetched record count."
+        if not assets:
+            raise ValueError(
+                "Full fetch returned no Mod records"
             )
 
-        # ----------------------------------------------------
-        # Build manifest
-        # ----------------------------------------------------
+        save_progress(
+            PROGRESS_FILE,
+            "running",
+            mode="full",
+            started_at=started_at,
+            total_assets=len(assets),
+            message="Verifying generated data assets",
+        )
+
+        verified_assets, total_records = (
+            verify_generated_assets(assets)
+        )
+
+        if total_records <= 0:
+            raise ValueError(
+                "Full fetch produced zero records"
+            )
+
+        if total_records != sum(
+            asset["count"] for asset in verified_assets
+        ):
+            raise ValueError(
+                "Total record count verification failed"
+            )
 
         manifest = {
             "schema_version": 1,
-
-            "source": "CurseForge",
-
+            "source": "CurseForge API",
             "game_id": GAME_ID,
-
             "generated_at": utc_now(),
-
             "mode": "full",
-
             "page_size": PAGE_SIZE,
-
-            "total_mods": total_mods,
-
-            "total_assets": len(assets),
-
-            "assets": assets,
+            "total_mods": total_records,
+            "total_assets": len(verified_assets),
+            "assets": verified_assets,
         }
 
         save_json(
-            MANIFEST_PATH,
-            manifest
+            MANIFEST_FILE,
+            manifest,
         )
 
-        # ----------------------------------------------------
-        # Save completed progress
-        # ----------------------------------------------------
+        # Verify that the manifest can be read back.
+        if not MANIFEST_FILE.is_file():
+            raise RuntimeError(
+                "Manifest was not created"
+            )
 
-        save_json(
-            PROGRESS_PATH,
-            {
-                "status": "completed",
-                "mode": "full",
-                "started_at": None,
-                "completed_at": utc_now(),
-                "total_mods": total_mods,
-                "total_assets": len(assets),
-            }
+        save_progress(
+            PROGRESS_FILE,
+            "success",
+            mode="full",
+            started_at=started_at,
+            finished_at=utc_now(),
+            total_mods=total_records,
+            total_assets=len(verified_assets),
+            message="Full fetch and local verification completed",
         )
 
-        print("--------------------------------")
-        print("Full fetch completed.")
-        print(f"Total Mods: {total_mods}")
-        print(f"Total Assets: {len(assets)}")
-        print(f"Data Directory: {DATA_DIR}")
-        print(f"Manifest: {MANIFEST_PATH}")
-        print("--------------------------------")
+        print("Full fetch completed")
+        print(f"Total Mods: {total_records}")
+        print(f"Total assets: {len(verified_assets)}")
+        print(f"Staging directory: {NEW_DATA_DIR}")
 
-    except Exception as error:
-
-        save_json(
-            PROGRESS_PATH,
-            {
-                "status": "failed",
-                "mode": "full",
-                "failed_at": utc_now(),
-                "error": str(error),
-            }
-        )
-
-        print(
-            f"Full fetch failed: {error}",
-            file=sys.stderr
+    except Exception as exc:
+        save_progress(
+            PROGRESS_FILE,
+            "failed",
+            mode="full",
+            started_at=started_at,
+            failed_at=utc_now(),
+            error=str(exc),
+            message="Full fetch failed; formal Release was not modified",
         )
 
         raise
