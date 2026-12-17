@@ -1,233 +1,262 @@
+
+from __future__ import annotations
+
 import json
 import os
 import time
-from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
+from typing import Any, Iterator
 
 import requests
 
-# Keep the existing CurseForge API interface unchanged.
-API_URL = "https://api.curseforge.com/v1/mods/search"
+
+API_BASE = "https://api.curseforge.com/v1"
 GAME_ID = 432
 PAGE_SIZE = 50
-MAX_FILE_SIZE = int(1.8 * 1024 * 1024 * 1024)
-REQUEST_TIMEOUT = 45
-MAX_RETRIES = 8
+REQUEST_INTERVAL = 1.0
+
+CHUNK_TARGET_BYTES = 1_800 * 1024 * 1024
+ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+API_KEY = os.getenv("CF_API_KEY")
+
+if not API_KEY:
+    raise RuntimeError("Missing CF_API_KEY environment variable")
+
+HEADERS = {
+    "x-api-key": API_KEY,
+    "Accept": "application/json",
+}
+
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
+
+_last_request_time = 0.0
 
 
-def require_api_key():
-    key = os.getenv("CF_API_KEY")
-    if not key:
-        raise RuntimeError("CF_API_KEY is missing.")
-    return key
+def request_json(url: str, params: dict | None = None) -> dict:
+    global _last_request_time
+
+    elapsed = time.monotonic() - _last_request_time
+
+    if elapsed < REQUEST_INTERVAL:
+        time.sleep(REQUEST_INTERVAL - elapsed)
+
+    response = SESSION.get(
+        url,
+        params=params,
+        timeout=60,
+    )
+
+    _last_request_time = time.monotonic()
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not isinstance(result, dict):
+        raise ValueError("API returned invalid JSON structure")
+
+    return result
 
 
-def parse_datetime(value):
-    if not value:
-        return None
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+def fetch_page(index: int = 0) -> dict:
+    return request_json(
+        f"{API_BASE}/mods/search",
+        {
+            "gameId": GAME_ID,
+            "index": index,
+            "pageSize": PAGE_SIZE,
+        },
+    )
 
 
-def format_datetime(value):
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+def fetch_all_pages() -> Iterator[dict]:
+    index = 0
+
+    while True:
+        result = fetch_page(index)
+
+        data = result.get("data", [])
+
+        if not isinstance(data, list):
+            raise ValueError("Invalid API data field")
+
+        if not data:
+            break
+
+        for mod in data:
+            if isinstance(mod, dict):
+                yield mod
+
+        pagination = result.get("pagination") or {}
+
+        total = pagination.get("totalCount")
+
+        index += len(data)
+
+        if total is not None and index >= int(total):
+            break
+
+        if len(data) < PAGE_SIZE:
+            break
 
 
-def fetch_page(index):
-    api_key = require_api_key()
-    # URL, query parameters, and x-api-key header are unchanged from the original scripts.
-    url = f"{API_URL}?gameId={GAME_ID}&index={index}&pageSize={PAGE_SIZE}"
-    headers = {"x-api-key": api_key}
+def load_json(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
 
-    for attempt in range(MAX_RETRIES):
-        response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
 
-        if response.status_code == 429 or response.status_code >= 500:
-            retry_after = response.headers.get("Retry-After")
-            try:
-                delay = min(int(retry_after), 900) if retry_after else min(2 ** attempt, 300)
-            except ValueError:
-                delay = min(2 ** attempt, 300)
-            if attempt == MAX_RETRIES - 1:
-                response.raise_for_status()
-            print(f"Temporary API response {response.status_code}; retrying in {delay}s.")
-            time.sleep(delay)
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+
+    with temp_path.open("w", encoding="utf-8") as f:
+        json.dump(
+            data,
+            f,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    temp_path.replace(path)
+
+
+def canonical_json_bytes(data: Any) -> bytes:
+    return json.dumps(
+        data,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+def data_hash(data: Any) -> str:
+    return hashlib.sha256(
+        canonical_json_bytes(data)
+    ).hexdigest()
+
+
+def deduplicate_mods(mods: list[dict]) -> list[dict]:
+    result = {}
+
+    for mod in mods:
+        mod_id = mod.get("id")
+
+        if mod_id is None:
             continue
 
-        # 401/403 are authentication/authorization failures, not rate limits.
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            raise RuntimeError("Unexpected CurseForge API response: missing data array.")
-        return payload["data"]
+        result[str(mod_id)] = mod
 
-    raise RuntimeError("CurseForge API request retries exhausted.")
+    return list(result.values())
 
 
-def atomic_save_state(state, state_file="state/progress.json"):
-    path = Path(state_file)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        json.dump(state, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-    temp.replace(path)
+def load_all_mods(directory: Path) -> list[dict]:
+    mods = []
+
+    if not directory.exists():
+        return mods
+
+    files = sorted(directory.glob("mods_*.json"))
+
+    for path in files:
+        data = load_json(path, [])
+
+        if not isinstance(data, list):
+            raise ValueError(
+                f"Invalid mod data file: {path}"
+            )
+
+        mods.extend(
+            item for item in data
+            if isinstance(item, dict)
+        )
+
+    return deduplicate_mods(mods)
 
 
-def load_state(state_file="state/progress.json"):
-    path = Path(state_file)
-    if not path.exists():
-        return {"last_update": "1970-01-01T00:00:00Z"}
-    with path.open("r", encoding="utf-8") as handle:
-        state = json.load(handle)
-    if "last_update" not in state:
-        state["last_update"] = "1970-01-01T00:00:00Z"
-    return state
+def split_mods(
+    mods: list[dict],
+    target_bytes: int = CHUNK_TARGET_BYTES,
+) -> list[bytes]:
+    if target_bytes <= 0 or target_bytes >= ASSET_MAX_BYTES:
+        raise ValueError("Invalid chunk size")
+
+    chunks = []
+    current = []
+    current_size = 2  # []
+
+    for mod in mods:
+        encoded = canonical_json_bytes(mod)
+
+        # Account for the comma between array elements.
+        added_size = len(encoded) + (1 if current else 0)
+
+        if current and current_size + added_size > target_bytes:
+            payload = b"[" + b",".join(current) + b"]"
+
+            if len(payload) >= ASSET_MAX_BYTES:
+                raise ValueError("Chunk exceeds GitHub asset limit")
+
+            chunks.append(payload)
+            current = []
+            current_size = 2
+            added_size = len(encoded)
+
+        if current_size + added_size > target_bytes:
+            raise ValueError(
+                f"Single mod exceeds chunk target: {mod.get('id')}"
+            )
+
+        current.append(encoded)
+        current_size += added_size
+
+    if current:
+        payload = b"[" + b",".join(current) + b"]"
+
+        if len(payload) >= ASSET_MAX_BYTES:
+            raise ValueError("Chunk exceeds GitHub asset limit")
+
+        chunks.append(payload)
+
+    return chunks
 
 
-class JsonArrayChunkWriter:
-    """Write valid JSON array assets, splitting before the GitHub asset-size limit."""
+def write_chunks(
+    mods: list[dict],
+    output_dir: Path,
+) -> list[dict]:
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    def __init__(self, directory="data", prefix="mods", max_size=MAX_FILE_SIZE):
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.prefix = prefix
-        self.max_size = max_size
-        self.index = 1
-        self.handle = None
-        self.current_size = 0
-        self.count = 0
+    for old_file in output_dir.glob("mods_*.json"):
+        old_file.unlink()
 
-    def _open_next(self):
-        if self.handle:
-            self.handle.write("\n]\n")
-            self.handle.close()
-        path = self.directory / f"{self.prefix}-{self.index:03d}.json"
-        self.index += 1
-        self.handle = path.open("w", encoding="utf-8")
-        self.handle.write("[\n")
-        self.current_size = 2
-        self.count = 0
+    chunks = split_mods(mods)
+    manifest = []
 
-    def write(self, obj):
-        encoded = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        byte_size = len(encoded.encode("utf-8")) + 2
-        if self.handle is None:
-            self._open_next()
-        if self.count and self.current_size + byte_size > self.max_size:
-            self._open_next()
-        if self.count:
-            self.handle.write(",\n")
-            self.current_size += 2
-        self.handle.write(encoded)
-        self.current_size += len(encoded.encode("utf-8"))
-        self.count += 1
+    for number, payload in enumerate(chunks, start=1):
+        filename = f"mods_{number:05d}.json"
+        path = output_dir / filename
 
-    def close(self):
-        if self.handle:
-            self.handle.write("\n]\n")
-            self.handle.close()
-            self.handle = None
+        path.write_bytes(payload)
 
-    def __enter__(self):
-        return self
+        actual_size = path.stat().st_size
 
-    def __exit__(self, exc_type, exc, tb):
-        if self.handle:
-            if exc_type is None:
-                self.close()
-            else:
-                self.handle.close()
-        return False
+        if actual_size >= ASSET_MAX_BYTES:
+            raise ValueError(
+                f"Asset too large: {filename}"
+            )
 
+        manifest.append({
+            "name": filename,
+            "size": actual_size,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "count": len(json.loads(payload)),
+        })
 
-def iter_json_records(path, chunk_size=1024 * 1024):
-    """
-    Stream JSON arrays without loading a potentially multi-GB asset into memory.
-    Also tolerates the previous project's legacy '[ / object, / object,' format.
-    """
-    decoder = json.JSONDecoder()
-    with open(path, "r", encoding="utf-8") as handle:
-        buffer = ""
-        position = 0
-        eof = False
-
-        def fill():
-            nonlocal buffer, eof
-            chunk = handle.read(chunk_size)
-            if chunk:
-                buffer += chunk
-            else:
-                eof = True
-
-        fill()
-        while position < len(buffer) and buffer[position].isspace():
-            position += 1
-
-        is_array = position < len(buffer) and buffer[position] == "["
-        if is_array:
-            position += 1
-            while True:
-                while True:
-                    while position < len(buffer) and (
-                        buffer[position].isspace() or buffer[position] == ","
-                    ):
-                        position += 1
-                    if position < len(buffer) or eof:
-                        break
-                    buffer = buffer[position:]
-                    position = 0
-                    fill()
-
-                if position >= len(buffer):
-                    return
-                if buffer[position] == "]":
-                    return
-
-                try:
-                    record, end = decoder.raw_decode(buffer, position)
-                    position = end
-                    if isinstance(record, dict):
-                        yield record
-                except json.JSONDecodeError:
-                    if eof:
-                        # Legacy files may have no closing ']'; accept complete records only.
-                        remainder = buffer[position:].strip().rstrip(",")
-                        if remainder:
-                            try:
-                                record = json.loads(remainder)
-                                if isinstance(record, dict):
-                                    yield record
-                            except json.JSONDecodeError as error:
-                                raise ValueError(f"Invalid JSON record in {path}: {error}") from error
-                        return
-                    buffer = buffer[position:]
-                    position = 0
-                    fill()
-        else:
-            # Legacy newline-delimited records.
-            pending = buffer
-            while True:
-                if "\n" in pending:
-                    line, pending = pending.split("\n", 1)
-                    line = line.strip().rstrip(",")
-                    if line and line not in ("[", "]"):
-                        try:
-                            record = json.loads(line)
-                            if isinstance(record, dict):
-                                yield record
-                        except json.JSONDecodeError:
-                            pass
-                elif eof:
-                    line = pending.strip().rstrip(",")
-                    if line and line not in ("[", "]"):
-                        record = json.loads(line)
-                        if isinstance(record, dict):
-                            yield record
-                    return
-                else:
-                    fill()
-                    pending += buffer
-                    buffer = ""
+    return manifest
