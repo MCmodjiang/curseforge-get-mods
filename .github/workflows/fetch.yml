@@ -1,121 +1,128 @@
 
-name: CurseForge Sync
+name: CurseForge Mods Data Sync
 
 on:
-  schedule:
-    - cron: "0 0 * * *"
   workflow_dispatch:
+  schedule:
+    - cron: "0 */12 * * *"
 
-# 允许工作流提交进度和创建/更新 Release
 permissions:
   contents: write
 
-# 避免多个同步任务同时运行，导致进度文件冲突
 concurrency:
-  group: curseforge-sync
+  group: curseforge-data-sync
   cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
+
+    env:
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
-      # 1. 获取仓库
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      # 2. 配置 Python
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: "3.12"
+          cache: pip
 
-      # 3. 安装依赖
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests
+          pip install -r requirements.txt
 
-      # 4. 检查 API 密钥
-      - name: Check CurseForge API key
-        env:
-          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+      # 只将 HTTP 404 视为首次运行。
+      # 其他状态码均视为异常，避免 API 故障时误触发全量初始化。
+      - name: Check official Release
+        id: release_check
+        shell: bash
         run: |
-          if [ -z "$CF_API_KEY" ]; then
-            echo "::error::CF_API_KEY is missing. Configure it in GitHub Actions Secrets."
-            exit 1
-          fi
-          echo "CurseForge API key is configured."
+          set -euo pipefail
 
-      # 5. 增量抓取
-      - name: Incremental fetch
-        env:
-          CF_API_KEY: ${{ secrets.CF_API_KEY }}
-        run: python fetch_incremental.py
+          STATUS=$(curl -sS \
+            -o /tmp/release-check.json \
+            -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/mods-data")
 
-      # 6. 生成索引
-      - name: Build index
-        run: python build_index.py
-
-      # 7. 检查生成文件
-      - name: Verify generated files
-        run: |
-          test -d data || {
-            echo "::error::data directory does not exist."
-            exit 1
-          }
-
-          test -f index/mods_index.json || {
-            echo "::error::index/mods_index.json was not generated."
-            exit 1
-          }
-
-          find data -maxdepth 1 -type f -name '*.json' -print
-
-          if ! find data -maxdepth 1 -type f -name '*.json' | grep -q .; then
-            echo "::error::No JSON data files were generated."
-            exit 1
-          fi
-
-      # 8. 保存进度
-      - name: Save progress
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add state/progress.json
-
-          if git diff --cached --quiet; then
-            echo "Progress file has no changes."
+          if [ "$STATUS" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Found existing mods-data Release."
+          elif [ "$STATUS" = "404" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No mods-data Release found. First-run mode."
           else
-            git commit -m "Update CurseForge sync progress"
-            git push
+            echo "GitHub API returned HTTP ${STATUS}."
+            cat /tmp/release-check.json
+            exit 1
           fi
 
-      # 9. 创建或更新 GitHub Release
-      - name: Publish Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: mods-data
-          name: CurseForge Mods Data
-          body: |
-            Automatically generated CurseForge mod data.
-
-            This Release is updated by GitHub Actions.
-          files: |
-            data/*.json
-            index/mods_index.json
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      # 10. 运行完成
-      - name: Summary
-        if: success()
+      # 首次运行：从头抓取全部数据。
+      - name: First full fetch
+        if: steps.release_check.outputs.exists == 'false'
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
         run: |
-          echo "CurseForge synchronization completed successfully."
-          echo "Release tag: mods-data"
+          set -euo pipefail
+
+          python fetch_full.py
+
+          mkdir -p work/new_data
+
+          if ! compgen -G "data/mods_*.json" > /dev/null; then
+            echo "No data chunks were generated."
+            exit 1
+          fi
+
+          mv data/mods_*.json work/new_data/
+          cp state/manifest.json work/new_data/manifest.json
+
+      # 后续运行：恢复正式 Release 中的旧数据。
+      - name: Restore previous Release
+        if: steps.release_check.outputs.exists == 'true'
+        run: |
+          set -euo pipefail
+          python restore_release.py
+
+      # 后续运行：扫描 API 并合并新旧数据。
+      - name: Incremental fetch
+        if: steps.release_check.outputs.exists == 'true'
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: |
+          set -euo pipefail
+          python fetch_incremental.py
+
+      - name: Build index
+        run: |
+          set -euo pipefail
+          python build_index.py
+
+      - name: Validate and compact data
+        run: |
+          set -euo pipefail
+          python compact_data.py
+
+      # 当前脚本只上传临时 Draft Release，不替换正式 mods-data。
+      - name: Upload staging Release
+        run: |
+          set -euo pipefail
+          python publish_release.py
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## CurseForge Data Sync" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Repository: ${GITHUB_REPOSITORY}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Run ID: ${GITHUB_RUN_ID}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Official Release tag: mods-data" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Publication: staging Draft Release only" >> "$GITHUB_STEP_SUMMARY"
