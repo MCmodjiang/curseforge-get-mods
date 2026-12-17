@@ -1,115 +1,171 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 from sync_common import (
+    GAME_ID,
+    PAGE_SIZE,
+    clean_directory,
     fetch_all_pages,
-    deduplicate_mods,
+    save_json,
+    utc_now,
     write_chunks,
-    data_hash,
 )
 
 
 ROOT_DIR = Path(__file__).resolve().parent
 
 DATA_DIR = ROOT_DIR / "data"
+
 STATE_DIR = ROOT_DIR / "state"
 
 MANIFEST_PATH = STATE_DIR / "manifest.json"
+
 PROGRESS_PATH = STATE_DIR / "progress.json"
 
 
 def main():
-    print("Starting full CurseForge data fetch...")
+    print("Starting CurseForge full data fetch.")
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"Game ID: {GAME_ID}")
+    print(f"Page size: {PAGE_SIZE}")
 
-    mods = []
-    seen_ids = set()
-
-    page_count = 0
-
-    for mod in fetch_all_pages():
-        mod_id = mod.get("id")
-
-        if mod_id is None:
-            continue
-
-        key = str(mod_id)
-
-        if key in seen_ids:
-            continue
-
-        seen_ids.add(key)
-        mods.append(mod)
-
-        if len(mods) % 1000 == 0:
-            print(f"Fetched {len(mods)} mods")
-
-    if not mods:
-        raise RuntimeError(
-            "No mods were fetched. Refusing to publish empty data."
-        )
-
-    mods = deduplicate_mods(mods)
-
-    print(f"Total unique mods: {len(mods)}")
-
-    manifest_entries = write_chunks(
-        mods,
-        DATA_DIR,
+    STATE_DIR.mkdir(
+        parents=True,
+        exist_ok=True
     )
 
-    manifest = {
-        "schema_version": 1,
-        "source": "CurseForge API",
-        "game_id": 432,
-        "total_mods": len(mods),
-        "total_assets": len(manifest_entries),
-        "assets": manifest_entries,
-        "data_hash": data_hash(mods),
-    }
+    save_json(
+        PROGRESS_PATH,
+        {
+            "status": "running",
+            "mode": "full",
+            "started_at": utc_now(),
+            "completed_at": None,
+            "total_mods": 0,
+            "total_assets": 0,
+        }
+    )
 
-    with MANIFEST_PATH.open(
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(
-            manifest,
-            f,
-            ensure_ascii=False,
-            indent=2,
+    try:
+        # ----------------------------------------------------
+        # Fetch all records
+        # ----------------------------------------------------
+
+        print("Fetching all CurseForge Mods...")
+
+        mods = fetch_all_pages()
+
+        if not mods:
+            raise RuntimeError(
+                "CurseForge returned no Mods. "
+                "Refusing to create an empty snapshot."
+            )
+
+        print(f"Fetched {len(mods)} records.")
+
+        # ----------------------------------------------------
+        # Prepare output directory
+        # ----------------------------------------------------
+
+        clean_directory(DATA_DIR)
+
+        # ----------------------------------------------------
+        # Write data chunks
+        # ----------------------------------------------------
+
+        print("Writing data chunks...")
+
+        assets = write_chunks(
+            mods,
+            DATA_DIR
         )
 
-    progress = {
-        "mode": "full",
-        "completed": True,
-        "total_mods": len(mods),
-    }
-
-    with PROGRESS_PATH.open(
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(
-            progress,
-            f,
-            ensure_ascii=False,
-            indent=2,
+        total_mods = sum(
+            asset["count"]
+            for asset in assets
         )
 
-    print("Full fetch completed successfully.")
-    print(f"Mods: {len(mods)}")
-    print(f"Assets: {len(manifest_entries)}")
+        if total_mods != len(mods):
+            raise RuntimeError(
+                "Written record count does not match "
+                "the fetched record count."
+            )
+
+        # ----------------------------------------------------
+        # Build manifest
+        # ----------------------------------------------------
+
+        manifest = {
+            "schema_version": 1,
+
+            "source": "CurseForge",
+
+            "game_id": GAME_ID,
+
+            "generated_at": utc_now(),
+
+            "mode": "full",
+
+            "page_size": PAGE_SIZE,
+
+            "total_mods": total_mods,
+
+            "total_assets": len(assets),
+
+            "assets": assets,
+        }
+
+        save_json(
+            MANIFEST_PATH,
+            manifest
+        )
+
+        # ----------------------------------------------------
+        # Save completed progress
+        # ----------------------------------------------------
+
+        save_json(
+            PROGRESS_PATH,
+            {
+                "status": "completed",
+                "mode": "full",
+                "started_at": None,
+                "completed_at": utc_now(),
+                "total_mods": total_mods,
+                "total_assets": len(assets),
+            }
+        )
+
+        print("--------------------------------")
+        print("Full fetch completed.")
+        print(f"Total Mods: {total_mods}")
+        print(f"Total Assets: {len(assets)}")
+        print(f"Data Directory: {DATA_DIR}")
+        print(f"Manifest: {MANIFEST_PATH}")
+        print("--------------------------------")
+
+    except Exception as error:
+
+        save_json(
+            PROGRESS_PATH,
+            {
+                "status": "failed",
+                "mode": "full",
+                "failed_at": utc_now(),
+                "error": str(error),
+            }
+        )
+
+        print(
+            f"Full fetch failed: {error}",
+            file=sys.stderr
+        )
+
+        raise
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"FULL FETCH FAILED: {exc}", file=sys.stderr)
-        raise
+    main()
