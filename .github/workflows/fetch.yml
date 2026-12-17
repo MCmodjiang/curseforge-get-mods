@@ -1,3 +1,4 @@
+
 name: CurseForge Sync
 
 on:
@@ -5,41 +6,116 @@ on:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
+# 允许工作流提交进度和创建/更新 Release
+permissions:
+  contents: write
+
+# 避免多个同步任务同时运行，导致进度文件冲突
+concurrency:
+  group: curseforge-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      # 1. 获取仓库
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-python@v4
+      # 2. 配置 Python
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - run: pip install requests
+      # 3. 安装依赖
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
 
-      - name: 增量抓取
+      # 4. 检查 API 密钥
+      - name: Check CurseForge API key
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: |
+          if [ -z "$CF_API_KEY" ]; then
+            echo "::error::CF_API_KEY is missing. Configure it in GitHub Actions Secrets."
+            exit 1
+          fi
+          echo "CurseForge API key is configured."
+
+      # 5. 增量抓取
+      - name: Incremental fetch
         env:
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
         run: python fetch_incremental.py
 
-      - name: 生成索引
+      # 6. 生成索引
+      - name: Build index
         run: python build_index.py
 
-      - name: 上传 Release
-        uses: softprops/action-gh-release@v1
+      # 7. 检查生成文件
+      - name: Verify generated files
+        run: |
+          test -d data || {
+            echo "::error::data directory does not exist."
+            exit 1
+          }
+
+          test -f index/mods_index.json || {
+            echo "::error::index/mods_index.json was not generated."
+            exit 1
+          }
+
+          find data -maxdepth 1 -type f -name '*.json' -print
+
+          if ! find data -maxdepth 1 -type f -name '*.json' | grep -q .; then
+            echo "::error::No JSON data files were generated."
+            exit 1
+          fi
+
+      # 8. 保存进度
+      - name: Save progress
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add state/progress.json
+
+          if git diff --cached --quiet; then
+            echo "Progress file has no changes."
+          else
+            git commit -m "Update CurseForge sync progress"
+            git push
+          fi
+
+      # 9. 创建或更新 GitHub Release
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: "mods-data"
+          tag_name: mods-data
+          name: CurseForge Mods Data
+          body: |
+            Automatically generated CurseForge mod data.
+
+            This Release is updated by GitHub Actions.
           files: |
             data/*.json
             index/mods_index.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 保存进度
+      # 10. 运行完成
+      - name: Summary
+        if: success()
         run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git add state/progress.json
-          git commit -m "Update progress" || echo "No changes"
-          git push
+          echo "CurseForge synchronization completed successfully."
+          echo "Release tag: mods-data"
