@@ -1,193 +1,190 @@
-from pathlib import Path
-import hashlib
-import json
+
+from __future__ import annotations
+
+import logging
 import sys
-import traceback
+from pathlib import Path
+from typing import Any, Iterator
+
+from sync_common import (
+    clean_directory,
+    iter_json_records,
+    load_json,
+    save_json,
+    utc_now,
+    verify_file,
+    write_chunks,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
+NEW_DATA_DIR = ROOT_DIR / "work" / "new_data"
+RELEASE_DIR = ROOT_DIR / "work" / "release"
 
-SOURCE_DIR = ROOT_DIR / "work" / "new_data"
-INDEX_PATH = ROOT_DIR / "index" / "mods_index.json"
-
-OUTPUT_DIR = ROOT_DIR / "work" / "release"
-
-ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
-
-
-def calculate_sha256(file_path):
-    """计算文件 SHA-256。"""
-
-    digest = hashlib.sha256()
-
-    with file_path.open("rb") as file:
-        while True:
-            chunk = file.read(8 * 1024 * 1024)
-
-            if not chunk:
-                break
-
-            digest.update(chunk)
-
-    return digest.hexdigest()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(__name__)
 
 
-def load_json(path):
-    with path.open("r", encoding="utf-8") as file:
-        return json.load(file)
+def iter_all_records(source_dir: Path) -> Iterator[dict[str, Any]]:
+    """按文件顺序逐条读取源分片，不一次性加载所有记录。"""
+    chunk_files = sorted(source_dir.glob("mods_*.json"))
+
+    if not chunk_files:
+        raise RuntimeError(f"找不到数据分片：{source_dir}")
+
+    seen_ids: set[int] = set()
+    total = 0
+
+    for file_path in chunk_files:
+        logger.info("读取分片：%s", file_path.name)
+
+        for record in iter_json_records(file_path):
+            mod_id = record.get("id")
+
+            if isinstance(mod_id, bool) or not isinstance(mod_id, int):
+                raise RuntimeError(
+                    f"记录缺少有效的整数 Mod ID：{file_path.name}"
+                )
+
+            if mod_id in seen_ids:
+                raise RuntimeError(f"发现重复 Mod ID：{mod_id}")
+
+            seen_ids.add(mod_id)
+            total += 1
+            yield record
+
+    if total == 0:
+        raise RuntimeError("源分片中没有任何记录。")
 
 
-def verify_source():
-    """验证待发布的数据和 manifest。"""
-
-    manifest_path = SOURCE_DIR / "manifest.json"
-
-    if not manifest_path.exists():
-        raise RuntimeError("缺少 manifest.json。")
-
-    manifest = load_json(manifest_path)
-
-    assets = manifest.get("assets")
-
-    if not isinstance(assets, list) or not assets:
-        raise RuntimeError("manifest 中没有有效的 assets。")
-
-    total_count = 0
-    seen_files = set()
+def verify_release_assets(
+    assets: list[dict[str, Any]],
+    expected_total: int,
+) -> None:
+    """校验发布目录中的全部分片。"""
+    actual_total = 0
+    seen_ids: set[int] = set()
 
     for asset in assets:
         name = asset.get("name")
+        if not isinstance(name, str) or not name:
+            raise RuntimeError("分片清单中存在无效文件名。")
 
-        if not name or name in seen_files:
-            raise RuntimeError("manifest 存在无效或重复的文件名。")
+        file_path = RELEASE_DIR / name
 
-        seen_files.add(name)
+        if not verify_file(
+            file_path,
+            expected_size=asset["size"],
+            expected_sha256=asset["sha256"],
+        ):
+            raise RuntimeError(f"分片完整性校验失败：{name}")
 
-        file_path = SOURCE_DIR / name
+        actual_count = 0
 
-        if not file_path.is_file():
-            raise RuntimeError(f"缺少数据分片：{name}")
+        for record in iter_json_records(file_path):
+            mod_id = record.get("id")
 
-        size = file_path.stat().st_size
+            if isinstance(mod_id, bool) or not isinstance(mod_id, int):
+                raise RuntimeError(f"{name} 中存在无效 Mod ID。")
 
-        if size >= ASSET_MAX_BYTES:
-            raise RuntimeError(f"分片超过 2 GiB：{name}")
+            if mod_id in seen_ids:
+                raise RuntimeError(f"发布数据中存在重复 Mod ID：{mod_id}")
 
-        if size != asset.get("size"):
-            raise RuntimeError(f"分片大小不一致：{name}")
+            seen_ids.add(mod_id)
+            actual_count += 1
 
-        actual_hash = calculate_sha256(file_path)
-
-        if actual_hash != asset.get("sha256"):
-            raise RuntimeError(f"分片 SHA-256 不一致：{name}")
-
-        with file_path.open("r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        if not isinstance(data, list):
-            raise RuntimeError(f"分片格式错误：{name}")
-
-        if len(data) != asset.get("count"):
-            raise RuntimeError(f"分片记录数量不一致：{name}")
-
-        total_count += len(data)
-
-    if total_count != manifest.get("total_mods"):
-        raise RuntimeError("总记录数与 manifest 不一致。")
-
-    return manifest
-
-
-def prepare_output(manifest):
-    """创建最终 Release 文件集合。"""
-
-    if OUTPUT_DIR.exists():
-        import shutil
-        shutil.rmtree(OUTPUT_DIR)
-
-    OUTPUT_DIR.mkdir(parents=True)
-
-    # 复制数据分片
-    for asset in manifest["assets"]:
-        name = asset["name"]
-
-        source = SOURCE_DIR / name
-        destination = OUTPUT_DIR / name
-
-        destination.write_bytes(source.read_bytes())
-
-    # 复制 manifest
-    (OUTPUT_DIR / "manifest.json").write_bytes(
-        (SOURCE_DIR / "manifest.json").read_bytes()
-    )
-
-    # 复制索引
-    if not INDEX_PATH.is_file():
-        raise RuntimeError("缺少 mods_index.json。")
-
-    index = load_json(INDEX_PATH)
-
-    if not isinstance(index, dict):
-        raise RuntimeError("索引格式错误。")
-
-    (OUTPUT_DIR / "mods_index.json").write_bytes(
-        INDEX_PATH.read_bytes()
-    )
-
-
-def verify_output(manifest):
-    """再次验证最终发布目录。"""
-
-    for asset in manifest["assets"]:
-        file_path = OUTPUT_DIR / asset["name"]
-
-        if not file_path.exists():
+        if actual_count != asset["count"]:
             raise RuntimeError(
-                f"最终发布目录缺少文件：{asset['name']}"
+                f"{name} 记录数不匹配："
+                f"清单为 {asset['count']}，实际为 {actual_count}"
             )
 
-        if file_path.stat().st_size != asset["size"]:
-            raise RuntimeError(
-                f"最终文件大小错误：{asset['name']}"
-            )
+        actual_total += actual_count
+        logger.info("发布分片校验通过：%s", name)
 
-        if calculate_sha256(file_path) != asset["sha256"]:
-            raise RuntimeError(
-                f"最终文件校验失败：{asset['name']}"
-            )
-
-    required_files = [
-        OUTPUT_DIR / "manifest.json",
-        OUTPUT_DIR / "mods_index.json",
-    ]
-
-    for file_path in required_files:
-        if not file_path.is_file():
-            raise RuntimeError(
-                f"最终发布目录缺少文件：{file_path.name}"
-            )
+    if actual_total != expected_total:
+        raise RuntimeError(
+            f"发布数据总记录数不匹配："
+            f"预期 {expected_total}，实际 {actual_total}"
+        )
 
 
-def main():
-    print("开始整理 Release 数据……")
+def main() -> None:
+    if not NEW_DATA_DIR.is_dir():
+        raise RuntimeError(
+            f"待整理的数据目录不存在：{NEW_DATA_DIR}。"
+            "请先运行 fetch_full.py 或 fetch_incremental.py。"
+        )
 
-    manifest = verify_source()
+    source_manifest_path = NEW_DATA_DIR / "manifest.json"
+    if not source_manifest_path.is_file():
+        raise RuntimeError("缺少 new_data/manifest.json。")
 
-    print("源数据验证通过。")
+    source_manifest = load_json(source_manifest_path, default=None)
 
-    prepare_output(manifest)
+    if not isinstance(source_manifest, dict):
+        raise RuntimeError("源 manifest.json 格式无效。")
 
-    verify_output(manifest)
+    source_total = source_manifest.get("total_mods")
+    if isinstance(source_total, bool) or not isinstance(source_total, int):
+        raise RuntimeError("源 manifest 缺少有效的 total_mods。")
 
-    print("Release 数据整理完成。")
-    print(f"Mod 总数：{manifest['total_mods']}")
-    print(f"数据分片：{manifest['total_assets']}")
-    print(f"输出目录：{OUTPUT_DIR}")
+    RELEASE_DIR.parent.mkdir(parents=True, exist_ok=True)
+    clean_directory(RELEASE_DIR)
+
+    try:
+        # 重新写入发布分片，确保输出目录内容来自本次已校验的数据。
+        assets = write_chunks(
+            iter_all_records(NEW_DATA_DIR),
+            RELEASE_DIR,
+        )
+
+        if not assets:
+            raise RuntimeError("没有生成发布分片。")
+
+        verify_release_assets(assets, source_total)
+
+        release_manifest = dict(source_manifest)
+        release_manifest.update(
+            {
+                "generated_at": utc_now(),
+                "total_mods": source_total,
+                "total_assets": len(assets),
+                "assets": assets,
+            }
+        )
+
+        manifest_path = RELEASE_DIR / "manifest.json"
+        save_json(manifest_path, release_manifest)
+
+        if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+            raise RuntimeError("发布 manifest 写入失败。")
+
+        # 再读取一次 manifest，避免只验证文件存在而没有验证内容。
+        saved_manifest = load_json(manifest_path, default=None)
+
+        if not isinstance(saved_manifest, dict):
+            raise RuntimeError("发布 manifest 无法重新解析。")
+
+        if saved_manifest.get("total_mods") != source_total:
+            raise RuntimeError("发布 manifest 的总记录数不一致。")
+
+        if saved_manifest.get("assets") != assets:
+            raise RuntimeError("发布 manifest 的分片清单不一致。")
+
+        logger.info(
+            "数据整理完成：%s 条记录，%s 个分片。",
+            source_total,
+            len(assets),
+        )
+
+    except Exception:
+        logger.exception("数据整理失败。")
+        raise
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"数据整理失败：{exc}", file=sys.stderr)
-        traceback.print_exc()
-        sys.exit(1)
+    main()
