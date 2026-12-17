@@ -4,6 +4,9 @@ name: CurseForge Mod Data Sync
 on:
   workflow_dispatch:
 
+  schedule:
+    - cron: "0 * * * *"
+
 permissions:
   contents: write
 
@@ -18,11 +21,9 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # 1. 获取仓库源码
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. 配置 Python
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -30,13 +31,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      # 3. 安装依赖
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 4. 判断是否存在有效的正式数据
       - name: Detect sync mode
         id: mode
         env:
@@ -44,7 +43,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python - <<'PY'
-          import json
           import os
           import re
           import requests
@@ -57,30 +55,24 @@ jobs:
               "/releases/tags/mods-data"
           )
 
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-          }
-
           response = requests.get(
               url,
-              headers=headers,
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
               timeout=(15, 60),
           )
 
           if response.status_code == 404:
               mode = "full"
-              print("No official release found. Full fetch selected.")
 
           elif response.status_code == 200:
               release = response.json()
 
               if release.get("draft"):
-                  raise RuntimeError(
-                      "The official Release is a draft. "
-                      "Refusing to overwrite data."
-                  )
+                  raise RuntimeError("Official Release is a draft.")
 
               body = release.get("body") or ""
 
@@ -92,15 +84,13 @@ jobs:
 
               if not match:
                   raise RuntimeError(
-                      "Release exists but its manifest pointer is invalid."
+                      "Official manifest pointer is invalid."
                   )
 
               manifest_name = match.group(1)
 
               if "/" in manifest_name or "\\" in manifest_name:
-                  raise RuntimeError(
-                      "Manifest pointer contains an invalid path."
-                  )
+                  raise RuntimeError("Invalid manifest path.")
 
               assets = release.get("assets", [])
 
@@ -111,65 +101,48 @@ jobs:
 
               if len(matches) != 1:
                   raise RuntimeError(
-                      "The pointed manifest asset is missing "
-                      "or duplicated."
+                      "Official manifest asset is missing or duplicated."
                   )
 
               mode = "incremental"
-              print(f"Valid release found: {manifest_name}")
 
           else:
               response.raise_for_status()
-              raise RuntimeError(
-                  f"Unexpected GitHub API status: "
-                  f"{response.status_code}"
-              )
+              raise RuntimeError("Unexpected GitHub API response.")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"mode={mode}\n")
 
-          print(f"Selected sync mode: {mode}")
+          print(f"Selected mode: {mode}")
           PY
 
-      # 5A. 首次运行：全量抓取
       - name: Full fetch
         if: steps.mode.outputs.mode == 'full'
         env:
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
-        run: |
-          python fetch_full.py
+        run: python fetch_full.py
 
-      # 5B. 后续运行：恢复正式 Release
       - name: Restore previous release
         if: steps.mode.outputs.mode == 'incremental'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          python restore_release.py
+        run: python restore_release.py
 
-      # 5C. 后续运行：增量更新
       - name: Incremental fetch
         if: steps.mode.outputs.mode == 'incremental'
         env:
           CF_API_KEY: ${{ secrets.CF_API_KEY }}
-        run: |
-          python fetch_incremental.py
+        run: python fetch_incremental.py
 
-      # 6. 整理数据并重新生成发布分片
       - name: Compact data
-        run: |
-          python compact_data.py
+        run: python compact_data.py
 
-      # 7. 生成 Mod ID 索引
       - name: Build index
-        run: |
-          python build_index.py
+        run: python build_index.py
 
-      # 8. 发布正式 GitHub Release
       - name: Publish official release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          python publish_release.py
+        run: python publish_release.py
