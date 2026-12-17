@@ -1,248 +1,219 @@
 
+from __future__ import annotations
+
+import logging
 import sys
 from pathlib import Path
-
-ROOT_DIR = Path(__file__).resolve().parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+from typing import Any
 
 from sync_common import (
     GAME_ID,
     PAGE_SIZE,
     clean_directory,
     fetch_all_pages,
-    read_mod_chunks,
+    get_mod_id,
+    iter_json_records,
     save_json,
+    save_progress,
     utc_now,
+    verify_file,
     write_chunks,
 )
 
-
+ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 WORK_DIR = ROOT_DIR / "work"
 NEW_DATA_DIR = WORK_DIR / "new_data"
 STATE_DIR = ROOT_DIR / "state"
-
 PROGRESS_FILE = STATE_DIR / "progress.json"
-MANIFEST_FILE = NEW_DATA_DIR / "manifest.json"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(__name__)
 
 
-def get_mod_id(mod):
-    mod_id = mod.get("id")
+def load_previous_records() -> dict[int, dict[str, Any]]:
+    """读取已恢复的旧分片，并按 Mod ID 建立记录表。"""
+    if not DATA_DIR.is_dir():
+        raise RuntimeError(
+            f"旧数据目录不存在：{DATA_DIR}。"
+            "请先运行 restore_release.py；如果没有正式 Release，应运行 fetch_full.py。"
+        )
 
-    if mod_id is None:
-        raise ValueError("发现缺少 id 字段的 Mod 记录")
+    chunk_files = sorted(DATA_DIR.glob("mods_*.json"))
+    if not chunk_files:
+        raise RuntimeError(
+            f"旧数据目录中没有 mods_*.json：{DATA_DIR}。"
+            "不能将空数据当作增量更新成功。"
+        )
 
-    return str(mod_id)
+    records: dict[int, dict[str, Any]] = {}
 
+    for file_path in chunk_files:
+        logger.info("读取旧数据：%s", file_path.name)
 
-def validate_mods(mods):
-    seen_ids = set()
+        for record in iter_json_records(file_path):
+            mod_id = get_mod_id(record)
 
-    for mod in mods:
-        if not isinstance(mod, dict):
-            raise ValueError("Mod 记录必须是 JSON 对象")
+            if mod_id in records:
+                raise RuntimeError(
+                    f"旧数据存在重复 Mod ID：{mod_id}，文件：{file_path.name}"
+                )
 
-        mod_id = get_mod_id(mod)
+            records[mod_id] = record
 
-        if mod_id in seen_ids:
-            raise ValueError(f"发现重复 Mod ID：{mod_id}")
+    if not records:
+        raise RuntimeError("旧数据分片中没有任何 Mod 记录。")
 
-        seen_ids.add(mod_id)
-
-    return seen_ids
-
-
-def build_manifest(
-    assets,
-    previous_total,
-    fetched_total,
-    merged_total,
-):
-    return {
-        "schema_version": 1,
-        "source": "CurseForge API",
-        "game_id": GAME_ID,
-        "generated_at": utc_now(),
-        "mode": "incremental",
-        "page_size": PAGE_SIZE,
-        "previous_total_mods": previous_total,
-        "fetched_api_mods": fetched_total,
-        "total_mods": merged_total,
-        "total_assets": len(assets),
-        "assets": assets,
-    }
+    logger.info("旧数据读取完成：%s 条", len(records))
+    return records
 
 
-def main():
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+def fetch_and_merge(
+    previous_records: dict[int, dict[str, Any]],
+) -> tuple[dict[int, dict[str, Any]], int]:
+    """扫描全部 API 分页，新记录覆盖旧记录，旧记录不会因 API 缺失而删除。"""
+    merged = previous_records
+    seen_api_ids: set[int] = set()
+    fetched_count = 0
+
+    for record in fetch_all_pages():
+        mod_id = get_mod_id(record)
+
+        if mod_id in seen_api_ids:
+            raise RuntimeError(f"API 返回重复 Mod ID：{mod_id}")
+
+        seen_api_ids.add(mod_id)
+        merged[mod_id] = record
+        fetched_count += 1
+
+        if fetched_count % 1000 == 0:
+            logger.info("API 已扫描 %s 条记录", fetched_count)
+
+    if fetched_count == 0:
+        raise RuntimeError(
+            "API 扫描结果为空，停止发布，避免将异常响应当作成功更新。"
+        )
+
+    return merged, fetched_count
+
+
+def verify_generated_assets(assets: list[dict[str, Any]]) -> None:
+    """重新验证生成的分片文件及记录数量。"""
+    verified_total = 0
+    verified_ids: set[int] = set()
+
+    for asset in assets:
+        file_path = NEW_DATA_DIR / asset["name"]
+
+        if not verify_file(
+            file_path,
+            expected_size=asset["size"],
+            expected_sha256=asset["sha256"],
+        ):
+            raise RuntimeError(f"分片完整性校验失败：{file_path.name}")
+
+        count = 0
+        for record in iter_json_records(file_path):
+            mod_id = get_mod_id(record)
+
+            if mod_id in verified_ids:
+                raise RuntimeError(f"生成的数据中存在重复 Mod ID：{mod_id}")
+
+            verified_ids.add(mod_id)
+            count += 1
+
+        if count != asset["count"]:
+            raise RuntimeError(
+                f"{file_path.name} 记录数不匹配："
+                f"预期 {asset['count']}，实际 {count}"
+            )
+
+        verified_total += count
+        logger.info("分片校验通过：%s（%s 条）", file_path.name, count)
+
+    if verified_total != len(verified_ids):
+        raise RuntimeError("分片总记录数与唯一 Mod ID 数量不一致。")
+
+
+def main() -> None:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    save_progress(
+        PROGRESS_FILE,
+        "running",
+        mode="incremental",
+        started_at=utc_now(),
+    )
 
     try:
-        save_json(
-            PROGRESS_FILE,
-            {
-                "status": "running",
-                "mode": "incremental",
-                "started_at": utc_now(),
-                "message": "正在读取旧数据",
-            },
-        )
-
-        if not DATA_DIR.exists():
-            raise FileNotFoundError(
-                "找不到 data 目录，请先恢复正式 Release 数据"
-            )
-
-        old_mods = read_mod_chunks(DATA_DIR)
-
-        if not old_mods:
-            raise ValueError(
-                "旧数据为空，不能执行增量更新；请先运行全量抓取"
-            )
-
-        old_ids = validate_mods(old_mods)
-
-        save_json(
-            PROGRESS_FILE,
-            {
-                "status": "running",
-                "mode": "incremental",
-                "started_at": utc_now(),
-                "previous_total_mods": len(old_mods),
-                "message": "正在完整扫描 CurseForge API",
-            },
-        )
-
-        api_mods = fetch_all_pages()
-
-        if not api_mods:
-            raise ValueError(
-                "CurseForge API 没有返回任何数据，停止更新"
-            )
-
-        api_ids = validate_mods(api_mods)
-
-        merged = {}
-
-        # 先加入旧记录，确保 API 未返回的记录得到保留。
-        for mod in old_mods:
-            merged[get_mod_id(mod)] = mod
-
-        # API 返回的新记录覆盖旧记录。
-        for mod in api_mods:
-            merged[get_mod_id(mod)] = mod
-
-        merged_mods = list(merged.values())
-
-        if not merged_mods:
-            raise ValueError("合并结果为空")
-
-        validate_mods(merged_mods)
-
-        if len(merged_mods) < len(old_mods):
-            raise ValueError(
-                "合并后的记录数量小于旧数据数量，停止更新"
-            )
-
-        save_json(
-            PROGRESS_FILE,
-            {
-                "status": "running",
-                "mode": "incremental",
-                "previous_total_mods": len(old_mods),
-                "fetched_api_mods": len(api_mods),
-                "merged_total_mods": len(merged_mods),
-                "message": "正在生成新数据分片",
-            },
-        )
-
+        # 只清理本次输出目录，不修改 restore_release.py 恢复的旧数据。
         clean_directory(NEW_DATA_DIR)
 
-        assets = write_chunks(
-            merged_mods,
-            NEW_DATA_DIR,
+        previous_records = load_previous_records()
+        previous_count = len(previous_records)
+
+        merged_records, fetched_count = fetch_and_merge(previous_records)
+
+        logger.info(
+            "合并完成：旧数据 %s 条，API 本次返回 %s 条，合并后 %s 条",
+            previous_count,
+            fetched_count,
+            len(merged_records),
         )
+
+        assets = write_chunks(merged_records.values(), NEW_DATA_DIR)
 
         if not assets:
-            raise ValueError("没有生成任何数据分片")
+            raise RuntimeError("没有生成任何数据分片。")
 
-        # 验证分片大小、记录数量、SHA256。
-        verified_mods = read_mod_chunks(NEW_DATA_DIR)
-        verified_ids = validate_mods(verified_mods)
+        verify_generated_assets(assets)
 
-        if len(verified_mods) != len(merged_mods):
-            raise ValueError("分片验证失败：记录数量不一致")
+        manifest = {
+            "schema_version": 1,
+            "source": "CurseForge API",
+            "game_id": GAME_ID,
+            "generated_at": utc_now(),
+            "mode": "incremental",
+            "page_size": PAGE_SIZE,
+            "previous_total_mods": previous_count,
+            "fetched_api_mods": fetched_count,
+            "total_mods": len(merged_records),
+            "total_assets": len(assets),
+            "assets": assets,
+        }
 
-        if verified_ids != set(merged.keys()):
-            raise ValueError("分片验证失败：Mod ID 集合不一致")
+        manifest_path = NEW_DATA_DIR / "manifest.json"
+        save_json(manifest_path, manifest)
 
-        for asset in assets:
-            asset_name = asset.get("name")
-            asset_size = asset.get("size")
-            asset_count = asset.get("count")
-            asset_sha256 = asset.get("sha256")
+        if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+            raise RuntimeError("manifest.json 写入失败或文件为空。")
 
-            if not asset_name:
-                raise ValueError("分片缺少文件名")
-
-            if not asset_size or asset_size <= 0:
-                raise ValueError(
-                    f"分片大小无效：{asset_name}"
-                )
-
-            if not asset_count or asset_count <= 0:
-                raise ValueError(
-                    f"分片记录数量无效：{asset_name}"
-                )
-
-            if not asset_sha256:
-                raise ValueError(
-                    f"分片缺少 SHA256：{asset_name}"
-                )
-
-        manifest = build_manifest(
-            assets=assets,
-            previous_total=len(old_mods),
-            fetched_total=len(api_mods),
-            merged_total=len(merged_mods),
-        )
-
-        save_json(MANIFEST_FILE, manifest)
-
-        save_json(
+        save_progress(
             PROGRESS_FILE,
-            {
-                "status": "success",
-                "mode": "incremental",
-                "finished_at": utc_now(),
-                "previous_total_mods": len(old_mods),
-                "fetched_api_mods": len(api_mods),
-                "merged_total_mods": len(merged_mods),
-                "new_api_ids": len(api_ids - old_ids),
-                "updated_or_existing_api_ids": len(api_ids & old_ids),
-                "retained_old_ids": len(old_ids - api_ids),
-                "total_assets": len(assets),
-                "message": "增量数据生成并完成基础验证",
-            },
+            "success",
+            mode="incremental",
+            completed_at=utc_now(),
+            previous_total_mods=previous_count,
+            fetched_api_mods=fetched_count,
+            total_mods=len(merged_records),
+            total_assets=len(assets),
         )
 
-        print(f"旧数据记录数：{len(old_mods)}")
-        print(f"API 返回记录数：{len(api_mods)}")
-        print(f"合并后记录数：{len(merged_mods)}")
-        print(f"新增 ID 数量：{len(api_ids - old_ids)}")
-        print(f"API 未返回而保留的旧 ID：{len(old_ids - api_ids)}")
-        print(f"生成分片数：{len(assets)}")
+        logger.info("增量更新完成。")
 
     except Exception as exc:
-        save_json(
+        logger.exception("增量更新失败。")
+        save_progress(
             PROGRESS_FILE,
-            {
-                "status": "failed",
-                "mode": "incremental",
-                "failed_at": utc_now(),
-                "error": str(exc),
-            },
+            "failed",
+            mode="incremental",
+            failed_at=utc_now(),
+            error=str(exc),
         )
         raise
 
