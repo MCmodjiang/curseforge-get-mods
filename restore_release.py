@@ -1,509 +1,437 @@
-from pathlib import Path
+
+from __future__ import annotations
+
 import hashlib
-import json
+import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
+from pathlib import Path
+from typing import Any
 
 import requests
 
+from sync_common import (
+    calculate_file_size,
+    calculate_sha256,
+    load_json,
+    save_progress,
+    utc_now,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
-
 DATA_DIR = ROOT_DIR / "data"
-INDEX_DIR = ROOT_DIR / "index"
-INDEX_PATH = INDEX_DIR / "mods_index.json"
+STATE_DIR = ROOT_DIR / "state"
+PROGRESS_FILE = STATE_DIR / "progress.json"
 
+REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "")
 RELEASE_TAG = "mods-data"
+GITHUB_API = "https://api.github.com"
+REQUEST_TIMEOUT = (15, 120)
+DOWNLOAD_BLOCK_SIZE = 1024 * 1024
 
-GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY")
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
-
-API_BASE = "https://api.github.com"
-CHUNK_SIZE = 8 * 1024 * 1024
-ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
-
-
-SESSION = requests.Session()
-
-SESSION.headers.update({
-    "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-})
-
-if GITHUB_TOKEN:
-    SESSION.headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(__name__)
 
 
-def get_release():
-    """获取指定 Tag 对应的 Release。"""
+def github_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
 
-    if not GITHUB_REPOSITORY:
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    return headers
+
+
+def get_release() -> dict[str, Any]:
+    if not REPOSITORY or "/" not in REPOSITORY:
         raise RuntimeError(
-            "缺少 GITHUB_REPOSITORY 环境变量。"
+            "缺少有效的 GITHUB_REPOSITORY 环境变量。"
         )
 
     url = (
-        f"{API_BASE}/repos/{GITHUB_REPOSITORY}"
+        f"{GITHUB_API}/repos/{REPOSITORY}"
         f"/releases/tags/{RELEASE_TAG}"
     )
 
-    response = SESSION.get(url, timeout=60)
+    response = requests.get(
+        url,
+        headers=github_headers(),
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    if response.status_code == 404:
+        raise RuntimeError(
+            f"正式 Release 不存在：{RELEASE_TAG}。"
+            "首次运行应执行全量抓取，而不是恢复旧数据。"
+        )
+
     response.raise_for_status()
 
     release = response.json()
 
-    if release.get("draft"):
-        raise RuntimeError(
-            "目标 Release 是 Draft，不能恢复。"
-        )
+    if not isinstance(release, dict):
+        raise RuntimeError("GitHub Release 响应格式无效。")
 
     return release
 
 
-def download_asset(asset, destination):
-    """流式下载 Release asset。"""
+def get_manifest_name(release: dict[str, Any]) -> str:
+    body = release.get("body") or ""
 
-    name = asset.get("name")
+    match = re.search(
+        r"(?m)^CURSEFORGE_DATA_MANIFEST=(manifest-v[^\s]+\.json)\s*$",
+        body,
+    )
 
-    if not name or Path(name).name != name:
+    if not match:
         raise RuntimeError(
-            f"非法 asset 文件名：{name}"
+            "正式 Release 描述中找不到有效的 "
+            "CURSEFORGE_DATA_MANIFEST 指针。"
         )
 
-    if name not in ("manifest.json", "mods_index.json"):
-        if not (
-            name.startswith("mods_")
-            and name.endswith(".json")
-        ):
-            raise RuntimeError(
-                f"不允许下载的文件：{name}"
-            )
+    return match.group(1)
+
+
+def find_asset(
+    release: dict[str, Any],
+    asset_name: str,
+) -> dict[str, Any]:
+    assets = release.get("assets")
+
+    if not isinstance(assets, list):
+        raise RuntimeError("Release 缺少 assets 列表。")
+
+    matches = [
+        asset
+        for asset in assets
+        if isinstance(asset, dict)
+        and asset.get("name") == asset_name
+    ]
+
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Release 中资产 {asset_name} 的匹配数量不是 1。"
+        )
+
+    return matches[0]
+
+
+def download_asset(
+    asset: dict[str, Any],
+    destination: Path,
+) -> None:
+    download_url = asset.get("browser_download_url")
+
+    if not isinstance(download_url, str) or not download_url.startswith(
+        "https://"
+    ):
+        raise RuntimeError(
+            f"资产下载地址无效：{asset.get('name')}"
+        )
 
     expected_size = asset.get("size")
 
-    if not isinstance(expected_size, int):
+    if (
+        isinstance(expected_size, bool)
+        or not isinstance(expected_size, int)
+        or expected_size < 0
+    ):
         raise RuntimeError(
-            f"asset 大小无效：{name}"
+            f"资产大小信息无效：{asset.get('name')}"
         )
 
-    if expected_size <= 0 or expected_size >= ASSET_MAX_BYTES:
-        raise RuntimeError(
-            f"asset 大小超出允许范围：{name}"
-        )
+    destination.parent.mkdir(parents=True, exist_ok=True)
 
-    url = asset.get("browser_download_url")
+    temporary_path = destination.with_name(
+        destination.name + ".part"
+    )
 
-    if not url:
-        raise RuntimeError(
-            f"缺少下载地址：{name}"
-        )
-
-    digest = hashlib.sha256()
     downloaded = 0
 
-    destination.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    with SESSION.get(
-        url,
-        stream=True,
-        timeout=(30, 300),
-        headers={
-            "Accept": "application/octet-stream"
-        },
-    ) as response:
-
-        response.raise_for_status()
-
-        with destination.open("wb") as file:
-            for chunk in response.iter_content(CHUNK_SIZE):
-
-                if not chunk:
-                    continue
-
-                downloaded += len(chunk)
-
-                if downloaded > expected_size:
-                    raise RuntimeError(
-                        f"下载文件超过声明大小：{name}"
-                    )
-
-                file.write(chunk)
-                digest.update(chunk)
-
-    if downloaded != expected_size:
-        raise RuntimeError(
-            f"下载大小不一致：{name}，"
-            f"预期 {expected_size}，实际 {downloaded}"
-        )
-
-    return digest.hexdigest()
-
-
-def load_json(path):
-    with path.open(
-        "r",
-        encoding="utf-8",
-    ) as file:
-        return json.load(file)
-
-
-def verify_snapshot(directory):
-    """根据 manifest 验证所有数据分片和索引。"""
-
-    manifest_path = directory / "manifest.json"
-
-    if not manifest_path.is_file():
-        raise RuntimeError(
-            "Release 缺少 manifest.json。"
-        )
-
-    manifest = load_json(manifest_path)
-
-    assets = manifest.get("assets")
-
-    if not isinstance(assets, list) or not assets:
-        raise RuntimeError(
-            "manifest 中没有有效的数据分片。"
-        )
-
-    total_count = 0
-    seen_names = set()
-    seen_ids = set()
-
-    for item in assets:
-
-        name = item.get("name")
-
-        if not name or Path(name).name != name:
-            raise RuntimeError(
-                "manifest 中存在非法文件名。"
-            )
-
-        if name in seen_names:
-            raise RuntimeError(
-                f"manifest 中存在重复文件：{name}"
-            )
-
-        seen_names.add(name)
-
-        file_path = directory / name
-
-        if not file_path.is_file():
-            raise RuntimeError(
-                f"缺少数据分片：{name}"
-            )
-
-        size = file_path.stat().st_size
-
-        if size != item.get("size"):
-            raise RuntimeError(
-                f"文件大小校验失败：{name}"
-            )
-
-        if size >= ASSET_MAX_BYTES:
-            raise RuntimeError(
-                f"分片超过 2 GiB：{name}"
-            )
-
-        digest = hashlib.sha256()
-
-        with file_path.open("rb") as file:
-            for chunk in iter(
-                lambda: file.read(CHUNK_SIZE),
-                b"",
-            ):
-                digest.update(chunk)
-
-        if digest.hexdigest() != item.get("sha256"):
-            raise RuntimeError(
-                f"SHA-256 校验失败：{name}"
-            )
-
-        with file_path.open(
-            "r",
-            encoding="utf-8",
-        ) as file:
-            mods = json.load(file)
-
-        if not isinstance(mods, list):
-            raise RuntimeError(
-                f"分片格式错误：{name}"
-            )
-
-        if len(mods) != item.get("count"):
-            raise RuntimeError(
-                f"记录数量校验失败：{name}"
-            )
-
-        for mod in mods:
-
-            if (
-                not isinstance(mod, dict)
-                or mod.get("id") is None
-            ):
-                raise RuntimeError(
-                    f"分片中存在无效 Mod 记录：{name}"
-                )
-
-            mod_id = str(mod["id"])
-
-            if mod_id in seen_ids:
-                raise RuntimeError(
-                    f"发现重复 Mod ID：{mod_id}"
-                )
-
-            seen_ids.add(mod_id)
-
-        total_count += len(mods)
-
-    if total_count != manifest.get("total_mods"):
-        raise RuntimeError(
-            "总 Mod 数量与 manifest 不一致。"
-        )
-
-    index_path = directory / "mods_index.json"
-
-    if not index_path.is_file():
-        raise RuntimeError(
-            "Release 缺少 mods_index.json。"
-        )
-
-    index = load_json(index_path)
-
-    if not isinstance(index, dict):
-        raise RuntimeError(
-            "mods_index.json 格式错误。"
-        )
-
-    if len(index) != total_count:
-        raise RuntimeError(
-            "索引数量与 Mod 数据数量不一致。"
-        )
-
-    if set(index.keys()) != seen_ids:
-        raise RuntimeError(
-            "索引中的 Mod ID 与数据分片不一致。"
-        )
-
-    return manifest
-
-
-def replace_local_data(staging_dir):
-    """验证完成后替换本地数据，失败时尝试回滚。"""
-
-    backup_dir = ROOT_DIR / "work" / "restore_backup"
-
-    DATA_DIR.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    backup_dir.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
-
-    had_old_data = DATA_DIR.exists()
-    had_old_index = INDEX_PATH.exists()
-
-    index_backup = backup_dir.parent / "restore_index_backup.json"
-
-    if index_backup.exists():
-        index_backup.unlink()
-
-    if had_old_data:
-        DATA_DIR.rename(backup_dir)
-
-    if had_old_index:
-        INDEX_PATH.rename(index_backup)
-
     try:
-        staging_data = staging_dir / "data"
-        staging_index = staging_dir / "mods_index.json"
+        with requests.get(
+            download_url,
+            headers=github_headers(),
+            stream=True,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+        ) as response:
+            response.raise_for_status()
 
-        staging_data.rename(DATA_DIR)
+            with temporary_path.open("wb") as output:
+                for block in response.iter_content(
+                    chunk_size=DOWNLOAD_BLOCK_SIZE
+                ):
+                    if not block:
+                        continue
 
-        INDEX_DIR.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+                    output.write(block)
+                    downloaded += len(block)
 
-        shutil.copy2(
-            staging_index,
-            INDEX_PATH,
-        )
+                    if downloaded > expected_size:
+                        raise RuntimeError(
+                            f"下载文件超过预期大小：{asset['name']}"
+                        )
+
+        if downloaded != expected_size:
+            raise RuntimeError(
+                f"下载大小不匹配：{asset['name']}，"
+                f"预期 {expected_size}，实际 {downloaded}"
+            )
+
+        temporary_path.replace(destination)
 
     except Exception:
-
-        if DATA_DIR.exists():
-            shutil.rmtree(DATA_DIR)
-
-        if INDEX_PATH.exists():
-            INDEX_PATH.unlink()
-
-        if had_old_data and backup_dir.exists():
-            backup_dir.rename(DATA_DIR)
-
-        if had_old_index and index_backup.exists():
-            index_backup.rename(INDEX_PATH)
-
+        temporary_path.unlink(missing_ok=True)
         raise
 
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
 
-    if index_backup.exists():
-        index_backup.unlink()
+def verify_manifest_asset(
+    directory: Path,
+    asset: dict[str, Any],
+) -> Path:
+    name = asset.get("name")
+    expected_size = asset.get("size")
+    expected_hash = asset.get("sha256")
+    expected_count = asset.get("count")
+
+    if not isinstance(name, str) or not name:
+        raise RuntimeError("manifest 中存在无效资产名称。")
+
+    if (
+        isinstance(expected_size, bool)
+        or not isinstance(expected_size, int)
+        or expected_size < 0
+    ):
+        raise RuntimeError(f"{name} 的 size 无效。")
+
+    if (
+        not isinstance(expected_hash, str)
+        or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_hash)
+    ):
+        raise RuntimeError(f"{name} 的 SHA-256 无效。")
+
+    if (
+        isinstance(expected_count, bool)
+        or not isinstance(expected_count, int)
+        or expected_count < 0
+    ):
+        raise RuntimeError(f"{name} 的 count 无效。")
+
+    file_path = directory / name
+
+    if calculate_file_size(file_path) != expected_size:
+        raise RuntimeError(f"{name} 文件大小校验失败。")
+
+    if calculate_sha256(file_path).lower() != expected_hash.lower():
+        raise RuntimeError(f"{name} SHA-256 校验失败。")
+
+    return file_path
 
 
-def main():
+def verify_chunk_records(
+    file_path: Path,
+    expected_count: int,
+) -> None:
+    from sync_common import get_mod_id, iter_json_records
 
-    print("正在查找 GitHub Release……")
+    count = 0
 
+    for record in iter_json_records(file_path):
+        get_mod_id(record)
+        count += 1
+
+    if count != expected_count:
+        raise RuntimeError(
+            f"{file_path.name} 记录数不匹配："
+            f"预期 {expected_count}，实际 {count}"
+        )
+
+
+def restore() -> dict[str, Any]:
     release = get_release()
-    assets = release.get("assets", [])
+    manifest_name = get_manifest_name(release)
 
-    if not assets:
-        raise RuntimeError(
-            "Release 中没有任何 assets。"
+    manifest_asset = find_asset(release, manifest_name)
+
+    temporary_root = Path(
+        tempfile.mkdtemp(
+            prefix="curseforge-restore-",
+            dir=ROOT_DIR,
         )
+    )
 
-    asset_map = {}
+    temporary_data = temporary_root / "data"
+    temporary_data.mkdir(parents=True, exist_ok=True)
 
-    for asset in assets:
+    try:
+        manifest_path = temporary_data / "manifest.json"
 
-        name = asset.get("name")
+        logger.info("下载正式 manifest：%s", manifest_name)
+        download_asset(manifest_asset, manifest_path)
 
-        if not name or name in asset_map:
-            raise RuntimeError(
-                "Release 存在空名称或重复名称的 asset。"
-            )
+        manifest = load_json(manifest_path, default=None)
 
-        asset_map[name] = asset
+        if not isinstance(manifest, dict):
+            raise RuntimeError("下载的 manifest 格式无效。")
 
-    required_files = {
-        "manifest.json",
-        "mods_index.json",
-    }
+        assets = manifest.get("assets")
+        total_mods = manifest.get("total_mods")
 
-    if not required_files.issubset(asset_map):
-        raise RuntimeError(
-            "Release 缺少 manifest.json 或 mods_index.json。"
-        )
-
-    with tempfile.TemporaryDirectory(
-        prefix="curseforge-restore-",
-        dir=ROOT_DIR,
-    ) as temporary:
-
-        staging_dir = Path(temporary)
-        data_staging = staging_dir / "data"
-
-        data_staging.mkdir()
-
-        print("正在下载 manifest……")
-
-        download_asset(
-            asset_map["manifest.json"],
-            data_staging / "manifest.json",
-        )
-
-        manifest = load_json(
-            data_staging / "manifest.json"
-        )
-
-        manifest_assets = manifest.get("assets")
+        if not isinstance(assets, list) or not assets:
+            raise RuntimeError("manifest 中没有有效的数据分片。")
 
         if (
-            not isinstance(manifest_assets, list)
-            or not manifest_assets
+            isinstance(total_mods, bool)
+            or not isinstance(total_mods, int)
+            or total_mods <= 0
         ):
-            raise RuntimeError(
-                "Release manifest 的 assets 无效。"
-            )
+            raise RuntimeError("manifest.total_mods 无效。")
 
-        shard_names = []
+        verified_total = 0
+        all_ids: set[int] = set()
 
-        for item in manifest_assets:
+        for asset_info in assets:
+            if not isinstance(asset_info, dict):
+                raise RuntimeError("manifest 中存在无效分片项目。")
 
-            name = item.get("name")
+            asset_name = asset_info.get("name")
+            if not isinstance(asset_name, str):
+                raise RuntimeError("分片名称无效。")
 
-            if (
-                not name
-                or Path(name).name != name
-                or not name.startswith("mods_")
-                or not name.endswith(".json")
-            ):
+            # 只允许普通文件名，禁止目录穿越。
+            if Path(asset_name).name != asset_name:
                 raise RuntimeError(
-                    "manifest 包含非法分片文件名。"
+                    f"分片名称包含非法路径：{asset_name}"
                 )
 
-            if name in shard_names:
-                raise RuntimeError(
-                    f"manifest 存在重复分片：{name}"
-                )
+            remote_asset = find_asset(release, asset_name)
+            destination = temporary_data / asset_name
 
-            shard_names.append(name)
+            logger.info("下载数据分片：%s", asset_name)
+            download_asset(remote_asset, destination)
 
-        missing = [
-            name for name in shard_names
-            if name not in asset_map
-        ]
+            verified_path = verify_manifest_asset(
+                temporary_data,
+                asset_info,
+            )
 
-        if missing:
+            verify_chunk_records(
+                verified_path,
+                asset_info["count"],
+            )
+
+            from sync_common import get_mod_id, iter_json_records
+
+            for record in iter_json_records(verified_path):
+                mod_id = get_mod_id(record)
+
+                if mod_id in all_ids:
+                    raise RuntimeError(
+                        f"不同分片中出现重复 Mod ID：{mod_id}"
+                    )
+
+                all_ids.add(mod_id)
+
+            verified_total += asset_info["count"]
+
+        if verified_total != total_mods:
             raise RuntimeError(
-                f"Release 缺少必要文件：{missing}"
+                f"总记录数不匹配：manifest={total_mods}，"
+                f"实际={verified_total}"
             )
 
-        print(
-            f"准备恢复 {len(shard_names)} 个数据分片。"
+        # 保留恢复所用的 manifest，便于后续排查和复核。
+        logger.info(
+            "全部数据校验通过：%s 条记录，%s 个分片。",
+            verified_total,
+            len(assets),
         )
 
-        for name in shard_names:
+        return {
+            "temporary_data": temporary_data,
+            "temporary_root": temporary_root,
+            "total_mods": verified_total,
+            "total_assets": len(assets),
+            "manifest_name": manifest_name,
+        }
 
-            print(f"下载：{name}")
+    except Exception:
+        shutil.rmtree(temporary_root, ignore_errors=True)
+        raise
 
-            download_asset(
-                asset_map[name],
-                data_staging / name,
-            )
 
-        print("正在下载索引……")
+def main() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
 
-        download_asset(
-            asset_map["mods_index.json"],
-            staging_dir / "mods_index.json",
+    save_progress(
+        PROGRESS_FILE,
+        "running",
+        mode="restore",
+        started_at=utc_now(),
+    )
+
+    try:
+        result = restore()
+
+        temporary_data = result["temporary_data"]
+        backup_dir = ROOT_DIR / "data.backup"
+
+        # 旧 data 目录只在新数据完整校验后才替换。
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+
+        if DATA_DIR.exists():
+            DATA_DIR.replace(backup_dir)
+
+        try:
+            temporary_data.replace(DATA_DIR)
+        except Exception:
+            # 替换失败时恢复旧目录。
+            if backup_dir.exists() and not DATA_DIR.exists():
+                backup_dir.replace(DATA_DIR)
+            raise
+
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+
+        shutil.rmtree(result["temporary_root"], ignore_errors=True)
+
+        save_progress(
+            PROGRESS_FILE,
+            "success",
+            mode="restore",
+            completed_at=utc_now(),
+            total_mods=result["total_mods"],
+            total_assets=result["total_assets"],
+            manifest=result["manifest_name"],
         )
 
-        verify_snapshot(data_staging)
+        logger.info("正式 Release 数据恢复完成。")
 
-        print(
-            "Release 数据校验通过，开始恢复本地目录。"
+    except Exception as exc:
+        logger.exception("正式 Release 数据恢复失败。")
+
+        save_progress(
+            PROGRESS_FILE,
+            "failed",
+            mode="restore",
+            failed_at=utc_now(),
+            error=str(exc),
         )
-
-        replace_local_data(staging_dir)
-
-    print("旧 Release 数据恢复完成。")
+        raise
 
 
 if __name__ == "__main__":
-
-    try:
-        main()
-
-    except Exception as exc:
-
-        print(
-            f"恢复失败：{exc}",
-            file=sys.stderr,
-        )
-
-        sys.exit(1)
+    main()
