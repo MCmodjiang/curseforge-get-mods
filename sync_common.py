@@ -4,365 +4,273 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import random
-import shutil
-import tempfile
-import threading
 import time
-
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterator
 
 import requests
 
 
-# ============================================================
-# CurseForge API configuration
-# ============================================================
-
 API_BASE = "https://api.curseforge.com/v1"
-
 GAME_ID = 432
 PAGE_SIZE = 50
 
+# 每次请求之间至少间隔 1 秒。
 REQUEST_INTERVAL = 1.0
-REQUEST_TIMEOUT = (15, 90)
 
-MAX_RETRIES = 8
-BACKOFF_BASE = 2.0
-BACKOFF_MAX = 120.0
-
-# ============================================================
-# GitHub Release asset configuration
-# ============================================================
-
-CHUNK_TARGET_BYTES = 1800 * 1024 * 1024
+# GitHub Release 单个资产目标大小：1.8 GiB。
+CHUNK_TARGET_BYTES = 1_800 * 1024 * 1024
 ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
-CHUNK_PREFIX = "mods_"
-CHUNK_SUFFIX = ".json"
+# CurseForge Search API 的最大可访问偏移范围。
+MAX_SEARCH_RESULTS = 10_000
 
-# ============================================================
-# HTTP session
-# ============================================================
+# ReleasedDate = 11。
+SORT_FIELD_RELEASED_DATE = 11
+SORT_ORDER_DESC = "desc"
+
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_RETRIES = 8
+REQUEST_TIMEOUT = (30, 120)
 
 SESSION = requests.Session()
-
 SESSION.headers.update({
     "Accept": "application/json",
-    "User-Agent": "curseforge-get-mods",
 })
 
-_request_lock = threading.Lock()
-_last_success_time = 0.0
+_last_request_time = 0.0
 
 
-# ============================================================
-# Time utilities
-# ============================================================
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def format_datetime(value: datetime | None = None) -> str:
-    value = value or datetime.now(timezone.utc)
-
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-
-    return value.astimezone(timezone.utc).isoformat()
+def utc_iso(value: datetime | None = None) -> str:
+    value = value or utc_now()
+    return value.astimezone(timezone.utc).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
 
 
-# ============================================================
-# API key
-# ============================================================
+def parse_api_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
+
+    except (ValueError, TypeError):
+        return None
+
 
 def get_api_key() -> str:
-    """
-    Read the CurseForge key only when an API request is needed.
-
-    The key is never written to files or printed.
-    """
-
-    key = os.environ.get("CF_API_KEY", "").strip()
+    key = os.getenv("CF_API_KEY", "").strip()
 
     if not key:
         raise RuntimeError(
-            "Missing GitHub Actions secret: CF_API_KEY"
+            "缺少 CF_API_KEY 环境变量，无法访问 CurseForge API。"
         )
 
     return key
 
 
-# ============================================================
-# Rate limiting and retry
-# ============================================================
+def _wait_for_request_interval() -> None:
+    global _last_request_time
 
-def _parse_retry_after(value: str | None) -> float | None:
-    if not value:
-        return None
+    elapsed = time.monotonic() - _last_request_time
 
-    try:
-        return max(0.0, float(value))
-    except (TypeError, ValueError):
-        pass
-
-    try:
-        retry_time = parsedate_to_datetime(value)
-
-        if retry_time.tzinfo is None:
-            retry_time = retry_time.replace(
-                tzinfo=timezone.utc
-            )
-
-        now = datetime.now(timezone.utc)
-
-        return max(
-            0.0,
-            (retry_time - now).total_seconds()
-        )
-
-    except (TypeError, ValueError, OverflowError):
-        return None
+    if elapsed < REQUEST_INTERVAL:
+        time.sleep(REQUEST_INTERVAL - elapsed)
 
 
-def _wait_before_request() -> None:
-    """
-    Enforce at least REQUEST_INTERVAL between successful
-    response completions and the next request start.
-    """
+def _retry_delay(response, attempt: int) -> float:
+    retry_after = response.headers.get("Retry-After")
 
-    global _last_success_time
+    if retry_after:
+        try:
+            return max(1.0, float(retry_after))
+        except ValueError:
+            pass
 
-    elapsed = time.monotonic() - _last_success_time
-
-    remaining = REQUEST_INTERVAL - elapsed
-
-    if remaining > 0:
-        time.sleep(remaining)
+    return min(60.0, 2.0 ** attempt)
 
 
 def request_json(
     url: str,
     params: dict[str, Any] | None = None,
 ) -> dict:
-    """
-    Make a CurseForge API request.
-
-    Retries:
-    - HTTP 429
-    - HTTP 500, 502, 503, 504
-    - Connection errors
-    - Timeouts
-
-    Non-retryable HTTP errors fail immediately.
-    """
-
-    global _last_success_time
+    global _last_request_time
 
     headers = {
         "x-api-key": get_api_key(),
         "Accept": "application/json",
     }
 
-    retryable_statuses = {
-        429,
-        500,
-        502,
-        503,
-        504,
-    }
-
     for attempt in range(MAX_RETRIES + 1):
+        _wait_for_request_interval()
 
-        with _request_lock:
-            _wait_before_request()
+        try:
+            response = SESSION.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT,
+            )
 
-            try:
-                response = SESSION.get(
-                    url,
-                    params=params,
-                    headers=headers,
-                    timeout=REQUEST_TIMEOUT,
-                )
+            _last_request_time = time.monotonic()
 
-                if response.status_code in retryable_statuses:
-                    retry_after = _parse_retry_after(
-                        response.headers.get("Retry-After")
-                    )
-
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                if attempt >= MAX_RETRIES:
                     response.raise_for_status()
 
-                response.raise_for_status()
+                delay = _retry_delay(response, attempt)
+                print(
+                    f"API 返回 HTTP {response.status_code}，"
+                    f"{delay:.1f} 秒后重试。"
+                )
+                time.sleep(delay)
+                continue
 
-                result = response.json()
+            response.raise_for_status()
 
-                if not isinstance(result, dict):
-                    raise ValueError(
-                        "CurseForge API returned invalid JSON"
-                    )
+            result = response.json()
 
-                _last_success_time = time.monotonic()
-
-                return result
-
-            except requests.exceptions.HTTPError as exc:
-                status = (
-                    exc.response.status_code
-                    if exc.response is not None
-                    else None
+            if not isinstance(result, dict):
+                raise ValueError(
+                    "CurseForge API 返回了无效 JSON 结构。"
                 )
 
-                if status not in retryable_statuses:
-                    raise
+            return result
 
-                retry_after = _parse_retry_after(
-                    exc.response.headers.get("Retry-After")
-                    if exc.response is not None
-                    else None
-                )
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+        ) as exc:
+            _last_request_time = time.monotonic()
 
-                if attempt >= MAX_RETRIES:
-                    raise
+            if attempt >= MAX_RETRIES:
+                raise RuntimeError(
+                    "CurseForge API 请求多次失败。"
+                ) from exc
 
-            except (
-                requests.exceptions.Timeout,
-                requests.exceptions.ConnectionError,
-            ):
-                retry_after = None
+            delay = min(60.0, 2.0 ** attempt)
 
-                if attempt >= MAX_RETRIES:
-                    raise
+            print(
+                f"网络请求失败，{delay:.1f} 秒后重试：{exc}"
+            )
+            time.sleep(delay)
 
-            except requests.exceptions.RequestException:
-                raise
+    raise RuntimeError("API 请求意外结束。")
 
-        delay = min(
-            BACKOFF_BASE * (2 ** attempt),
-            BACKOFF_MAX,
+
+def fetch_page(
+    index: int = 0,
+    sort_field: int | None = None,
+    sort_order: str | None = None,
+) -> dict:
+    if index < 0:
+        raise ValueError("index 不能小于 0。")
+
+    if index + PAGE_SIZE > MAX_SEARCH_RESULTS:
+        raise RuntimeError(
+            "搜索偏移超过 CurseForge API 的 10,000 条上限。"
         )
 
-        if retry_after is not None:
-            delay = max(delay, retry_after)
+    params: dict[str, Any] = {
+        "gameId": GAME_ID,
+        "index": index,
+        "pageSize": PAGE_SIZE,
+    }
 
-        # Small random jitter reduces synchronized retries.
-        delay += random.uniform(0.0, min(1.0, delay * 0.1))
+    if sort_field is not None:
+        params["sortField"] = sort_field
 
-        time.sleep(delay)
+    if sort_order is not None:
+        if sort_order not in ("asc", "desc"):
+            raise ValueError("sort_order 必须是 asc 或 desc。")
 
-    raise RuntimeError("CurseForge API request failed")
-
-
-# ============================================================
-# CurseForge pagination
-# ============================================================
-
-def fetch_page(index: int = 0) -> dict:
-    if index < 0:
-        raise ValueError("Page index cannot be negative")
+        params["sortOrder"] = sort_order
 
     return request_json(
         f"{API_BASE}/mods/search",
-        {
-            "gameId": GAME_ID,
-            "index": index,
-            "pageSize": PAGE_SIZE,
-        },
+        params,
     )
 
 
-def fetch_all_pages() -> Iterator[dict]:
-    """
-    Fetch all CurseForge Mod records.
-
-    Yields records one at a time to avoid accumulating
-    every API page in memory.
-    """
-
+def iter_search_mods(
+    sort_field: int | None = None,
+    sort_order: str | None = None,
+) -> Iterator[dict]:
     index = 0
-    total_count = None
+    reported_total = None
 
     while True:
-        result = fetch_page(index)
+        result = fetch_page(
+            index=index,
+            sort_field=sort_field,
+            sort_order=sort_order,
+        )
 
-        data = result.get("data")
+        data = result.get("data", [])
 
         if not isinstance(data, list):
-            raise ValueError(
-                "CurseForge API returned an invalid data field"
-            )
+            raise ValueError("API data 字段不是列表。")
 
         pagination = result.get("pagination") or {}
 
-        if not isinstance(pagination, dict):
-            raise ValueError(
-                "CurseForge API returned invalid pagination"
-            )
+        total = pagination.get("totalCount")
 
-        current_total = pagination.get("totalCount")
+        if total is not None:
+            reported_total = int(total)
 
-        if current_total is not None:
-            try:
-                current_total = int(current_total)
-            except (TypeError, ValueError):
-                raise ValueError(
-                    "Invalid CurseForge totalCount"
-                )
-
-            if current_total < 0:
-                raise ValueError(
-                    "Invalid negative totalCount"
-                )
-
-            if total_count is None:
-                total_count = current_total
-            elif current_total != total_count:
+            if reported_total > MAX_SEARCH_RESULTS:
                 raise RuntimeError(
-                    "CurseForge totalCount changed during pagination"
+                    "当前搜索条件的结果超过 10,000 条。"
+                    "单次 Search Mods 分页无法完整访问全部结果，"
+                    "必须先设计分类分区抓取，不能静默截断。"
                 )
 
         if not data:
-            if total_count is not None and index < total_count:
-                raise RuntimeError(
-                    "CurseForge returned an empty page before "
-                    "the advertised total was reached"
-                )
             break
 
         for mod in data:
-            if not isinstance(mod, dict):
-                raise ValueError(
-                    "CurseForge returned a non-object Mod record"
-                )
-
-            if mod.get("id") is None:
-                raise ValueError(
-                    "CurseForge returned a Mod without an ID"
-                )
-
-            yield mod
+            if isinstance(mod, dict) and mod.get("id") is not None:
+                yield mod
 
         index += len(data)
 
-        if total_count is not None:
-            if index >= total_count:
-                break
-        elif len(data) < PAGE_SIZE:
+        if reported_total is not None and index >= reported_total:
             break
 
+        if len(data) < PAGE_SIZE:
+            break
 
-# ============================================================
-# JSON utilities
-# ============================================================
+        if index >= MAX_SEARCH_RESULTS:
+            raise RuntimeError(
+                "达到 API 搜索偏移上限，但仍有未读取结果。"
+            )
 
-def load_json(
-    path: Path,
-    default: Any = None,
-) -> Any:
 
+def fetch_all_pages() -> Iterator[dict]:
+    return iter_search_mods()
+
+
+def iter_released_mods_desc() -> Iterator[dict]:
+    return iter_search_mods(
+        sort_field=SORT_FIELD_RELEASED_DATE,
+        sort_order=SORT_ORDER_DESC,
+    )
+
+
+def load_json(path: Path, default: Any = None) -> Any:
     if not path.exists():
         return default
 
@@ -370,42 +278,20 @@ def load_json(
         return json.load(file)
 
 
-def save_json(
-    path: Path,
-    data: Any,
-) -> None:
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
 
-    path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    temporary = path.with_suffix(path.suffix + ".tmp")
 
-    temp_path = path.with_name(
-        path.name + ".tmp"
-    )
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(
+            data,
+            file,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
-    try:
-        with temp_path.open(
-            "w",
-            encoding="utf-8",
-            newline="\n",
-        ) as file:
-
-            json.dump(
-                data,
-                file,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-
-            file.flush()
-            os.fsync(file.fileno())
-
-        os.replace(temp_path, path)
-
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
+    temporary.replace(path)
 
 
 def canonical_json_bytes(data: Any) -> bytes:
@@ -423,464 +309,101 @@ def data_hash(data: Any) -> str:
     ).hexdigest()
 
 
-# ============================================================
-# JSON array streaming reader
-# ============================================================
-
-def iter_json_records(
-    path: Path,
-    buffer_size: int = 1024 * 1024,
-) -> Iterator[dict]:
-    """
-    Read a JSON array incrementally.
-
-    This avoids loading an entire large data asset into memory.
-    """
-
-    decoder = json.JSONDecoder()
-
-    with path.open("r", encoding="utf-8") as file:
-
-        buffer = ""
-        position = 0
-        eof = False
-
-        def fill_buffer() -> bool:
-            nonlocal buffer, position, eof
-
-            if eof:
-                return False
-
-            if position:
-                buffer = buffer[position:]
-                position = 0
-
-            chunk = file.read(buffer_size)
-
-            if not chunk:
-                eof = True
-                return False
-
-            buffer += chunk
-            return True
-
-        def skip_whitespace() -> None:
-            nonlocal position
-
-            while True:
-                while (
-                    position < len(buffer)
-                    and buffer[position].isspace()
-                ):
-                    position += 1
-
-                if position < len(buffer) or eof:
-                    return
-
-                fill_buffer()
-
-        skip_whitespace()
-
-        if position >= len(buffer) or buffer[position] != "[":
-            raise ValueError(
-                f"Expected JSON array: {path}"
-            )
-
-        position += 1
-        first_item = True
-
-        while True:
-            skip_whitespace()
-
-            if position >= len(buffer):
-                raise ValueError(
-                    f"Unexpected end of JSON array: {path}"
-                )
-
-            if buffer[position] == "]":
-                position += 1
-                break
-
-            if not first_item:
-                if buffer[position] != ",":
-                    raise ValueError(
-                        f"Expected comma in JSON array: {path}"
-                    )
-
-                position += 1
-                skip_whitespace()
-
-                if (
-                    position < len(buffer)
-                    and buffer[position] == "]"
-                ):
-                    raise ValueError(
-                        f"Trailing comma in JSON array: {path}"
-                    )
-
-            while True:
-                try:
-                    value, end = decoder.raw_decode(
-                        buffer,
-                        position,
-                    )
-
-                    position = end
-                    break
-
-                except json.JSONDecodeError:
-                    if not fill_buffer():
-                        raise ValueError(
-                            f"Invalid or incomplete JSON: {path}"
-                        )
-
-            if not isinstance(value, dict):
-                raise ValueError(
-                    f"Non-object record in {path}"
-                )
-
-            yield value
-
-            first_item = False
-
-        skip_whitespace()
-
-        if position < len(buffer):
-            if buffer[position:].strip():
-                raise ValueError(
-                    f"Unexpected data after JSON array: {path}"
-                )
-
-        while fill_buffer():
-            if buffer.strip():
-                raise ValueError(
-                    f"Unexpected trailing data: {path}"
-                )
-
-
-# ============================================================
-# Mod data utilities
-# ============================================================
-
 def get_mod_id(mod: dict) -> str:
     mod_id = mod.get("id")
 
     if mod_id is None:
-        raise ValueError("Mod record is missing id")
+        raise ValueError("Mod 缺少 id 字段。")
 
     return str(mod_id)
 
 
-def deduplicate_mods(
-    mods: Iterable[dict],
-) -> list[dict]:
-
-    result = {}
+def deduplicate_mods(mods: list[dict]) -> list[dict]:
+    result: dict[str, dict] = {}
 
     for mod in mods:
-        mod_id = get_mod_id(mod)
-        result[mod_id] = mod
+        if not isinstance(mod, dict) or mod.get("id") is None:
+            continue
+
+        result[get_mod_id(mod)] = mod
 
     return list(result.values())
 
 
-def read_mod_chunks(
-    directory: Path,
-) -> list[dict]:
+def load_all_mods(directory: Path) -> list[dict]:
+    mods: list[dict] = []
 
     if not directory.exists():
-        return []
+        return mods
 
-    result = {}
-    files = sorted(
-        directory.glob("mods_*.json")
-    )
+    for path in sorted(directory.glob("mods_*.json")):
+        data = load_json(path)
 
-    for path in files:
-        for mod in iter_json_records(path):
-            mod_id = get_mod_id(mod)
-
-            if mod_id in result:
-                raise ValueError(
-                    f"Duplicate Mod ID in old data: {mod_id}"
-                )
-
-            result[mod_id] = mod
-
-    return list(result.values())
-
-
-# ============================================================
-# File integrity
-# ============================================================
-
-def calculate_file_size(path: Path) -> int:
-    return path.stat().st_size
-
-
-def calculate_sha256(
-    path: Path,
-    buffer_size: int = 8 * 1024 * 1024,
-) -> str:
-
-    digest = hashlib.sha256()
-
-    with path.open("rb") as file:
-        while True:
-            chunk = file.read(buffer_size)
-
-            if not chunk:
-                break
-
-            digest.update(chunk)
-
-    return digest.hexdigest()
-
-
-def verify_file(
-    path: Path,
-    expected_size: int | None = None,
-    expected_sha256: str | None = None,
-) -> dict:
-
-    if not path.is_file():
-        raise FileNotFoundError(path)
-
-    actual_size = calculate_file_size(path)
-    actual_sha256 = calculate_sha256(path)
-
-    if expected_size is not None:
-        if actual_size != expected_size:
+        if not isinstance(data, list):
             raise ValueError(
-                f"File size mismatch: {path.name}"
+                f"数据分片不是 JSON 数组：{path.name}"
             )
 
-    if expected_sha256 is not None:
-        if actual_sha256 != expected_sha256:
-            raise ValueError(
-                f"SHA256 mismatch: {path.name}"
-            )
+        for item in data:
+            if isinstance(item, dict):
+                mods.append(item)
 
-    return {
-        "name": path.name,
-        "size": actual_size,
-        "sha256": actual_sha256,
-    }
+    return deduplicate_mods(mods)
 
 
-# ============================================================
-# Streaming chunk writer
-# ============================================================
-
-def write_chunks(
-    mods: Iterable[dict],
+def write_mod_chunks(
+    mods: list[dict],
     output_dir: Path,
-    target_bytes: int = CHUNK_TARGET_BYTES,
 ) -> list[dict]:
-    """
-    Write Mod records into JSON array assets.
-
-    Records are streamed, rather than accumulated into one
-    giant in-memory list.
-    """
-
-    if target_bytes <= 0:
-        raise ValueError("Invalid chunk target size")
-
-    if target_bytes >= ASSET_MAX_BYTES:
-        raise ValueError(
-            "Chunk target must be smaller than asset limit"
-        )
-
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     for old_file in output_dir.glob("mods_*.json"):
         old_file.unlink()
 
-    assets = []
-    current_file = None
-    current_path = None
-    current_size = 0
-    current_count = 0
-    current_hash = None
-    chunk_number = 0
-
-    def close_chunk():
-        nonlocal current_file
-        nonlocal current_path
-        nonlocal current_size
-        nonlocal current_count
-        nonlocal current_hash
-
-        if current_file is None:
-            return
-
-        current_file.write(b"]")
-        current_file.flush()
-        os.fsync(current_file.fileno())
-        current_file.close()
-
-        actual_size = current_path.stat().st_size
-        actual_hash = calculate_sha256(current_path)
-
-        if actual_size >= ASSET_MAX_BYTES:
-            raise ValueError(
-                f"Asset exceeds GitHub limit: {current_path.name}"
-            )
-
-        assets.append({
-            "name": current_path.name,
-            "size": actual_size,
-            "count": current_count,
-            "sha256": actual_hash,
-        })
-
-        current_file = None
-        current_path = None
-        current_size = 0
-        current_count = 0
-        current_hash = None
-
-    def open_chunk():
-        nonlocal current_file
-        nonlocal current_path
-        nonlocal current_size
-        nonlocal current_count
-        nonlocal current_hash
-        nonlocal chunk_number
-
-        chunk_number += 1
-
-        filename = (
-            f"{CHUNK_PREFIX}{chunk_number:05d}"
-            f"{CHUNK_SUFFIX}"
-        )
-
-        current_path = output_dir / filename
-        current_file = current_path.open("wb")
-
-        current_file.write(b"[")
-        current_size = 1
-        current_count = 0
-        current_hash = hashlib.sha256()
+    chunks: list[list[bytes]] = []
+    current: list[bytes] = []
+    current_size = 2
 
     for mod in mods:
-        if not isinstance(mod, dict):
-            raise ValueError(
-                "Mod record must be a JSON object"
-            )
-
-        get_mod_id(mod)
-
         encoded = canonical_json_bytes(mod)
+        added_size = len(encoded) + (1 if current else 0)
 
-        added_size = len(encoded)
-
-        if current_count:
-            added_size += 1
-
-        if current_file is None:
-            open_chunk()
-
-        if (
-            current_count
-            and current_size + added_size + 1 > target_bytes
-        ):
-            close_chunk()
-            open_chunk()
+        if current and current_size + added_size > CHUNK_TARGET_BYTES:
+            chunks.append(current)
+            current = []
+            current_size = 2
             added_size = len(encoded)
 
-        if current_size + added_size + 1 > target_bytes:
-            raise ValueError(
-                f"Single Mod exceeds chunk target: {mod.get('id')}"
+        if current_size + added_size > CHUNK_TARGET_BYTES:
+            raise RuntimeError(
+                f"单条 Mod 记录超过分片目标大小：{mod.get('id')}"
             )
 
-        if current_count:
-            current_file.write(b",")
-
-        current_file.write(encoded)
-
+        current.append(encoded)
         current_size += added_size
-        current_count += 1
 
-    close_chunk()
+    if current:
+        chunks.append(current)
 
-    return assets
+    manifest_assets = []
 
+    for number, records in enumerate(chunks, start=1):
+        filename = f"mods_{number:05d}.json"
+        payload = b"[" + b",".join(records) + b"]"
 
-# ============================================================
-# Directory and copy utilities
-# ============================================================
+        if len(payload) >= ASSET_MAX_BYTES:
+            raise RuntimeError(
+                f"数据分片超过 GitHub 限制：{filename}"
+            )
 
-def clean_directory(directory: Path) -> None:
-    if directory.exists():
-        shutil.rmtree(directory)
+        path = output_dir / filename
+        path.write_bytes(payload)
 
-    directory.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+        manifest_assets.append({
+            "name": filename,
+            "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "count": len(records),
+        })
 
-
-def copy_file(
-    source: Path,
-    destination: Path,
-) -> None:
-
-    destination.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    shutil.copyfile(
-        source,
-        destination,
-    )
-
-
-def create_temp_directory(
-    parent: Path,
-    prefix: str = "staging-",
-) -> Path:
-
-    parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    return Path(
-        tempfile.mkdtemp(
-            prefix=prefix,
-            dir=parent,
-        )
-    )
-
-
-# ============================================================
-# Runtime state
-# ============================================================
-
-def save_progress(
-    path: Path,
-    status: str,
-    **details: Any,
-) -> None:
-
-    payload = {
-        "status": status,
-        "updated_at": utc_now(),
-        **details,
-    }
-
-    save_json(path, payload)
-
-
-def atomic_save_state(
-    path: Path,
-    data: dict,
-) -> None:
-
-    save_json(path, data)
+    return manifest_assets
