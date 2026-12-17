@@ -1,5 +1,4 @@
 [![English](https://img.shields.io/badge/lang-English-blue)](README.md)
-[![中文](https://img.shields.io/badge/语言-中文-red)](README_zh.md)
 中文说明
 CurseForge 模组数据同步系统
 一个用于自动抓取、更新、索引并发布 CurseForge 模组元数据 的完整自动化系统。
