@@ -1,149 +1,251 @@
-from pathlib import Path
-import sys
-import traceback
 
-from sync_common import (
-    fetch_all_pages,
-    deduplicate_mods,
-    load_all_mods,
-    write_chunks,
-    data_hash,
-    save_json,
-)
+import sys
+from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from sync_common import (
+    GAME_ID,
+    PAGE_SIZE,
+    clean_directory,
+    fetch_all_pages,
+    read_mod_chunks,
+    save_json,
+    utc_now,
+    write_chunks,
+)
+
+
 DATA_DIR = ROOT_DIR / "data"
+WORK_DIR = ROOT_DIR / "work"
+NEW_DATA_DIR = WORK_DIR / "new_data"
 STATE_DIR = ROOT_DIR / "state"
 
-OUTPUT_DIR = ROOT_DIR / "work" / "new_data"
-
-MANIFEST_PATH = STATE_DIR / "manifest.json"
-PROGRESS_PATH = STATE_DIR / "progress.json"
+PROGRESS_FILE = STATE_DIR / "progress.json"
+MANIFEST_FILE = NEW_DATA_DIR / "manifest.json"
 
 
-def load_old_snapshot():
-    """读取工作流从旧 Release 恢复的数据。"""
+def get_mod_id(mod):
+    mod_id = mod.get("id")
 
-    if not DATA_DIR.exists():
-        raise RuntimeError(
-            "找不到旧数据目录。请先由 GitHub Actions 恢复 mods-data Release。"
-        )
+    if mod_id is None:
+        raise ValueError("发现缺少 id 字段的 Mod 记录")
 
-    old_mods = load_all_mods(DATA_DIR)
-
-    if not old_mods:
-        raise RuntimeError(
-            "旧数据为空。首次运行请使用 fetch_full.py。"
-        )
-
-    return old_mods
+    return str(mod_id)
 
 
-def merge_mods(old_mods, new_mods):
-    """按 Mod ID 合并，新 API 数据覆盖旧记录。"""
+def validate_mods(mods):
+    seen_ids = set()
 
-    merged = {}
+    for mod in mods:
+        if not isinstance(mod, dict):
+            raise ValueError("Mod 记录必须是 JSON 对象")
 
-    for mod in old_mods:
-        mod_id = mod.get("id")
+        mod_id = get_mod_id(mod)
 
-        if mod_id is not None:
-            merged[mod_id] = mod
+        if mod_id in seen_ids:
+            raise ValueError(f"发现重复 Mod ID：{mod_id}")
 
-    for mod in new_mods:
-        mod_id = mod.get("id")
+        seen_ids.add(mod_id)
 
-        if mod_id is not None:
-            merged[mod_id] = mod
+    return seen_ids
 
-    return deduplicate_mods(list(merged.values()))
+
+def build_manifest(
+    assets,
+    previous_total,
+    fetched_total,
+    merged_total,
+):
+    return {
+        "schema_version": 1,
+        "source": "CurseForge API",
+        "game_id": GAME_ID,
+        "generated_at": utc_now(),
+        "mode": "incremental",
+        "page_size": PAGE_SIZE,
+        "previous_total_mods": previous_total,
+        "fetched_api_mods": fetched_total,
+        "total_mods": merged_total,
+        "total_assets": len(assets),
+        "assets": assets,
+    }
 
 
 def main():
-    print("开始增量同步。")
-
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. 读取旧 Release 恢复的数据
-    print("正在读取旧数据……")
-    old_mods = load_old_snapshot()
-
-    print(f"旧数据数量：{len(old_mods)}")
-
-    # 2. 完整扫描 CurseForge API
-    print("正在完整扫描 CurseForge API……")
-    new_mods = fetch_all_pages()
-
-    if not new_mods:
-        raise RuntimeError(
-            "API 没有返回任何 Mod，停止发布以保护旧快照。"
+    try:
+        save_json(
+            PROGRESS_FILE,
+            {
+                "status": "running",
+                "mode": "incremental",
+                "started_at": utc_now(),
+                "message": "正在读取旧数据",
+            },
         )
 
-    print(f"本次 API 返回：{len(new_mods)}")
+        if not DATA_DIR.exists():
+            raise FileNotFoundError(
+                "找不到 data 目录，请先恢复正式 Release 数据"
+            )
 
-    # 3. 合并数据
-    print("正在合并数据……")
-    merged_mods = merge_mods(old_mods, new_mods)
+        old_mods = read_mod_chunks(DATA_DIR)
 
-    if not merged_mods:
-        raise RuntimeError("合并结果为空，停止发布。")
+        if not old_mods:
+            raise ValueError(
+                "旧数据为空，不能执行增量更新；请先运行全量抓取"
+            )
 
-    print(f"合并后总数量：{len(merged_mods)}")
+        old_ids = validate_mods(old_mods)
 
-    # 4. 写入独立暂存目录，不直接覆盖旧数据
-    print("正在生成新的数据分片……")
+        save_json(
+            PROGRESS_FILE,
+            {
+                "status": "running",
+                "mode": "incremental",
+                "started_at": utc_now(),
+                "previous_total_mods": len(old_mods),
+                "message": "正在完整扫描 CurseForge API",
+            },
+        )
 
-    if OUTPUT_DIR.exists():
-        for file in OUTPUT_DIR.glob("mods_*.json"):
-            file.unlink()
+        api_mods = fetch_all_pages()
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        if not api_mods:
+            raise ValueError(
+                "CurseForge API 没有返回任何数据，停止更新"
+            )
 
-    assets = write_chunks(
-        merged_mods,
-        OUTPUT_DIR,
-    )
+        api_ids = validate_mods(api_mods)
 
-    # 5. 生成 manifest
-    manifest = {
-        "schema_version": 1,
-        "source": "CurseForge API",
-        "game_id": 432,
-        "total_mods": len(merged_mods),
-        "total_assets": len(assets),
-        "assets": assets,
-        "data_hash": data_hash(merged_mods),
-    }
+        merged = {}
 
-    manifest_path = OUTPUT_DIR / "manifest.json"
-    save_json(manifest_path, manifest)
+        # 先加入旧记录，确保 API 未返回的记录得到保留。
+        for mod in old_mods:
+            merged[get_mod_id(mod)] = mod
 
-    # 6. 记录同步进度
-    progress = {
-        "mode": "incremental",
-        "completed": True,
-        "old_mods": len(old_mods),
-        "api_mods": len(new_mods),
-        "total_mods": len(merged_mods),
-        "total_assets": len(assets),
-        "data_hash": manifest["data_hash"],
-    }
+        # API 返回的新记录覆盖旧记录。
+        for mod in api_mods:
+            merged[get_mod_id(mod)] = mod
 
-    save_json(PROGRESS_PATH, progress)
+        merged_mods = list(merged.values())
 
-    # 7. 输出结果
-    print("增量同步完成。")
-    print(f"旧数据：{len(old_mods)}")
-    print(f"API 数据：{len(new_mods)}")
-    print(f"合并数据：{len(merged_mods)}")
-    print(f"分片数量：{len(assets)}")
-    print(f"暂存目录：{OUTPUT_DIR}")
+        if not merged_mods:
+            raise ValueError("合并结果为空")
+
+        validate_mods(merged_mods)
+
+        if len(merged_mods) < len(old_mods):
+            raise ValueError(
+                "合并后的记录数量小于旧数据数量，停止更新"
+            )
+
+        save_json(
+            PROGRESS_FILE,
+            {
+                "status": "running",
+                "mode": "incremental",
+                "previous_total_mods": len(old_mods),
+                "fetched_api_mods": len(api_mods),
+                "merged_total_mods": len(merged_mods),
+                "message": "正在生成新数据分片",
+            },
+        )
+
+        clean_directory(NEW_DATA_DIR)
+
+        assets = write_chunks(
+            merged_mods,
+            NEW_DATA_DIR,
+        )
+
+        if not assets:
+            raise ValueError("没有生成任何数据分片")
+
+        # 验证分片大小、记录数量、SHA256。
+        verified_mods = read_mod_chunks(NEW_DATA_DIR)
+        verified_ids = validate_mods(verified_mods)
+
+        if len(verified_mods) != len(merged_mods):
+            raise ValueError("分片验证失败：记录数量不一致")
+
+        if verified_ids != set(merged.keys()):
+            raise ValueError("分片验证失败：Mod ID 集合不一致")
+
+        for asset in assets:
+            asset_name = asset.get("name")
+            asset_size = asset.get("size")
+            asset_count = asset.get("count")
+            asset_sha256 = asset.get("sha256")
+
+            if not asset_name:
+                raise ValueError("分片缺少文件名")
+
+            if not asset_size or asset_size <= 0:
+                raise ValueError(
+                    f"分片大小无效：{asset_name}"
+                )
+
+            if not asset_count or asset_count <= 0:
+                raise ValueError(
+                    f"分片记录数量无效：{asset_name}"
+                )
+
+            if not asset_sha256:
+                raise ValueError(
+                    f"分片缺少 SHA256：{asset_name}"
+                )
+
+        manifest = build_manifest(
+            assets=assets,
+            previous_total=len(old_mods),
+            fetched_total=len(api_mods),
+            merged_total=len(merged_mods),
+        )
+
+        save_json(MANIFEST_FILE, manifest)
+
+        save_json(
+            PROGRESS_FILE,
+            {
+                "status": "success",
+                "mode": "incremental",
+                "finished_at": utc_now(),
+                "previous_total_mods": len(old_mods),
+                "fetched_api_mods": len(api_mods),
+                "merged_total_mods": len(merged_mods),
+                "new_api_ids": len(api_ids - old_ids),
+                "updated_or_existing_api_ids": len(api_ids & old_ids),
+                "retained_old_ids": len(old_ids - api_ids),
+                "total_assets": len(assets),
+                "message": "增量数据生成并完成基础验证",
+            },
+        )
+
+        print(f"旧数据记录数：{len(old_mods)}")
+        print(f"API 返回记录数：{len(api_mods)}")
+        print(f"合并后记录数：{len(merged_mods)}")
+        print(f"新增 ID 数量：{len(api_ids - old_ids)}")
+        print(f"API 未返回而保留的旧 ID：{len(old_ids - api_ids)}")
+        print(f"生成分片数：{len(assets)}")
+
+    except Exception as exc:
+        save_json(
+            PROGRESS_FILE,
+            {
+                "status": "failed",
+                "mode": "incremental",
+                "failed_at": utc_now(),
+                "error": str(exc),
+            },
+        )
+        raise
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"增量同步失败：{exc}", file=sys.stderr)
-        traceback.print_exc()
-        sys.exit(1)
+    main()
