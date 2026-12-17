@@ -1,82 +1,149 @@
-import os
-from datetime import datetime, timezone
 from pathlib import Path
+import sys
+import traceback
 
 from sync_common import (
-    PAGE_SIZE, JsonArrayChunkWriter, atomic_save_state, fetch_page,
-    format_datetime, load_state, parse_datetime,
+    fetch_all_pages,
+    deduplicate_mods,
+    load_all_mods,
+    write_chunks,
+    data_hash,
+    save_json,
 )
+
+ROOT_DIR = Path(__file__).resolve().parent
+DATA_DIR = ROOT_DIR / "data"
+STATE_DIR = ROOT_DIR / "state"
+
+OUTPUT_DIR = ROOT_DIR / "work" / "new_data"
+
+MANIFEST_PATH = STATE_DIR / "manifest.json"
+PROGRESS_PATH = STATE_DIR / "progress.json"
+
+
+def load_old_snapshot():
+    """读取工作流从旧 Release 恢复的数据。"""
+
+    if not DATA_DIR.exists():
+        raise RuntimeError(
+            "找不到旧数据目录。请先由 GitHub Actions 恢复 mods-data Release。"
+        )
+
+    old_mods = load_all_mods(DATA_DIR)
+
+    if not old_mods:
+        raise RuntimeError(
+            "旧数据为空。首次运行请使用 fetch_full.py。"
+        )
+
+    return old_mods
+
+
+def merge_mods(old_mods, new_mods):
+    """按 Mod ID 合并，新 API 数据覆盖旧记录。"""
+
+    merged = {}
+
+    for mod in old_mods:
+        mod_id = mod.get("id")
+
+        if mod_id is not None:
+            merged[mod_id] = mod
+
+    for mod in new_mods:
+        mod_id = mod.get("id")
+
+        if mod_id is not None:
+            merged[mod_id] = mod
+
+    return deduplicate_mods(list(merged.values()))
 
 
 def main():
-    state = load_state()
-    last_update = parse_datetime(state["last_update"])
-    latest_seen = last_update
+    print("开始增量同步。")
 
-    run_id = os.getenv("GITHUB_RUN_ID", "manual")
-    run_attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
-    output_prefix = f"mods-update-{run_id}-{run_attempt}"
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
 
-    data_dir = Path("data")
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # 1. 读取旧 Release 恢复的数据
+    print("正在读取旧数据……")
+    old_mods = load_old_snapshot()
 
-    page_index = 0
-    total_seen = 0
-    total_updated = 0
-    writer = None
+    print(f"旧数据数量：{len(old_mods)}")
 
-    try:
-        while True:
-            print(f"Incremental scan: index={page_index}")
-            records = fetch_page(page_index)
-            if not records:
-                break
+    # 2. 完整扫描 CurseForge API
+    print("正在完整扫描 CurseForge API……")
+    new_mods = fetch_all_pages()
 
-            changed = []
-            for mod in records:
-                total_seen += 1
-                modified = parse_datetime(mod.get("dateModified"))
-                if modified and modified > latest_seen:
-                    latest_seen = modified
-                if modified and modified > last_update:
-                    changed.append(mod)
+    if not new_mods:
+        raise RuntimeError(
+            "API 没有返回任何 Mod，停止发布以保护旧快照。"
+        )
 
-            if changed:
-                if writer is None:
-                    writer = JsonArrayChunkWriter(
-                        directory=data_dir,
-                        prefix=output_prefix,
-                    )
-                for mod in changed:
-                    writer.write(mod)
-                    total_updated += 1
+    print(f"本次 API 返回：{len(new_mods)}")
 
-            # Do not stop at the first unchanged page: the existing endpoint
-            # does not explicitly guarantee dateModified ordering.
-            if len(records) < PAGE_SIZE:
-                break
-            page_index += PAGE_SIZE
+    # 3. 合并数据
+    print("正在合并数据……")
+    merged_mods = merge_mods(old_mods, new_mods)
 
-        if writer is not None:
-            writer.close()
+    if not merged_mods:
+        raise RuntimeError("合并结果为空，停止发布。")
 
-        # Save progress only after every page has been scanned successfully.
-        state["last_update"] = format_datetime(latest_seen)
-        state["total_records_scanned"] = total_seen
-        state["last_incremental_updated"] = total_updated
-        atomic_save_state(state)
+    print(f"合并后总数量：{len(merged_mods)}")
 
-    except Exception:
-        if writer is not None and writer.handle:
-            writer.handle.close()
-        # Do not advance progress on a failed or incomplete scan.
-        raise
+    # 4. 写入独立暂存目录，不直接覆盖旧数据
+    print("正在生成新的数据分片……")
 
-    print(
-        f"Incremental scan completed: scanned={total_seen}, "
-        f"updated={total_updated}, last_update={format_datetime(latest_seen)}"
+    if OUTPUT_DIR.exists():
+        for file in OUTPUT_DIR.glob("mods_*.json"):
+            file.unlink()
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    assets = write_chunks(
+        merged_mods,
+        OUTPUT_DIR,
     )
+
+    # 5. 生成 manifest
+    manifest = {
+        "schema_version": 1,
+        "source": "CurseForge API",
+        "game_id": 432,
+        "total_mods": len(merged_mods),
+        "total_assets": len(assets),
+        "assets": assets,
+        "data_hash": data_hash(merged_mods),
+    }
+
+    manifest_path = OUTPUT_DIR / "manifest.json"
+    save_json(manifest_path, manifest)
+
+    # 6. 记录同步进度
+    progress = {
+        "mode": "incremental",
+        "completed": True,
+        "old_mods": len(old_mods),
+        "api_mods": len(new_mods),
+        "total_mods": len(merged_mods),
+        "total_assets": len(assets),
+        "data_hash": manifest["data_hash"],
+    }
+
+    save_json(PROGRESS_PATH, progress)
+
+    # 7. 输出结果
+    print("增量同步完成。")
+    print(f"旧数据：{len(old_mods)}")
+    print(f"API 数据：{len(new_mods)}")
+    print(f"合并数据：{len(merged_mods)}")
+    print(f"分片数量：{len(assets)}")
+    print(f"暂存目录：{OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"增量同步失败：{exc}", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(1)
