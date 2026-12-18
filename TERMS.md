@@ -23,3 +23,31 @@
 5.2 因本协议引起的或与本协议有关的任何争议，双方应友好协商解决；协商不成的，任何一方均有权向许可方所在地有管辖权的人民法院提起诉讼。
 5.3 如果本协议的任何条款被有管辖权的法院认定为无效或不可执行，该条款应在最小必要范围内予以限制或删除，其余条款继续完全有效。
 5.4 本协议构成双方就本软件许可事宜的完整合意，取代所有 prior 或 contemporaneous 的口头或书面协议。许可方对本协议的任何修改或豁免，均需以书面形式作出并由许可方签字确认。
+The following is the English version：
+
+SOFTWARE LICENSE AGREEMENT
+
+This Software License Agreement (the "Agreement") is made and entered into by and between the Developer (hereinafter referred to as "Licensor") and any individual or legal entity that downloads, installs, accesses or uses the Software (hereinafter referred to as "User"). This Agreement takes effect upon the User starting to use the Software.
+Article 1 Open Source Code License
+1.1 The Licensor hereby grants the User a worldwide, non-exclusive, royalty-free license to access, copy, modify and distribute all source code contained in the GitHub repository https://github.com/MCmodjiang/mc-mod-integrator, subject to full compliance with all terms of this Agreement.
+1.2 Use of the aforementioned source code shall comply with the terms of the open source license (such as MIT, Apache 2.0 or GPL) designated by the Licensor in the LICENSE file within the repository. If no open source license is explicitly specified in the repository, the User is only permitted to read and compile the source code for personal learning and research purposes. Any commercial distribution without the written consent of the Licensor is strictly prohibited.
+Article 2 Restrictions on Compiled Release Versions
+2.1 The User expressly acknowledges that all release builds distributed via the Release page of this repository (including but not limited to .jar, .exe, .zip and other executable files, collectively referred to as the "Release Software") are proprietary property of the Licensor. The compiled object code, internal structure, organization and underlying logic of the Release Software constitute trade secrets of the Licensor.
+2.2 Reverse engineering, decompilation, disassembly, decoding or any other activity intended to extract, reconstruct or analyze the source code or underlying algorithms of the Release Software is strictly prohibited.​ No exception shall apply, regardless of whether the User acts for personal learning, vulnerability research, compatibility testing or any other purpose.
+2.3 The User may only run the Release Software as an integrated program for its intended design purposes, and shall not circumvent any technical protection measures embedded in the Software.
+Article 3 Liability & Indemnification
+3.1 If the User violates the prohibitions set forth in Article 2 of this Agreement, which directly or indirectly results in CurseForge (or its affiliated entities) suspending, revoking, restricting or imposing any penalty, charge, fine, cost, damage or adverse consequence against the API key provided by CurseForge to the Licensor (collectively referred to as "CurseForge Penalties"), the User shall bear full responsibility for all such consequences.
+3.2 The User irrevocably agrees to fully indemnify and hold harmless the Licensor against all direct, indirect, incidental, consequential, punitive damages and reasonable legal expenses (including attorneys’ fees and litigation costs) incurred or assumed by the Licensor arising from or related to the CurseForge Penalties described above. In the event of breach, the Licensor reserve the right, at its sole discretion, to take one or more of the following actions concurrently or separately:
+(a) Immediately terminate all rights and licenses granted to the User for the use of the Release Software;
+(b) Require the User to return, destroy or delete all copies of the Release Software;
+(c) Initiate legal proceedings to enforce the User’s liability, and claim liquidated damages equal to twice the total amount of the CurseForge Penalties;
+(d) Publicly disclose relevant information of the breaching User as a warning to other users.
+3.3 This indemnification clause shall survive the termination of this Agreement until all CurseForge Penalties are finally resolved and the Licensor receives full compensation.
+Article 4 Disclaimer of Warranty
+4.1 The Software (including source code and compiled release versions) is provided on an "AS IS"​ basis, without any express or implied warranty of any kind, including but not limited to warranties of merchantability, suitability for a particular purpose, title and non-infringement. The Licensor does not guarantee that the Software will meet the User’s requirements, operate uninterrupted or error-free.
+4.2 Under no circumstances shall the Licensor be liable for any indirect, special, incidental or consequential damages (including loss of profits, data loss or business interruption) arising from or relating to the use or inability to use the Software, even if the Licensor has been advised of the possibility of such damages.
+Article 5 General Provisions
+5.1 This Agreement shall be governed by and construed in accordance with the laws of the People’s Republic of China.
+5.2 Any dispute arising from or in connection with this Agreement shall first be settled through friendly consultation. If no settlement is reached, either party may submit the dispute to the people’s court with jurisdiction over the Licensor’s domicile.
+5.3 If any provision of this Agreement is held invalid or unenforceable by a court of competent jurisdiction, such provision shall be limited or deleted to the minimum extent necessary, and the remaining provisions shall remain in full force and effect.
+5.4 This Agreement constitutes the entire agreement between the parties with respect to the licensing of the Software, and supersedes all prior or contemporaneous oral or written understandings. Any amendment or waiver of this Agreement shall be made in writing and signed by the Licensor.
