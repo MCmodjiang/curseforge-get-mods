@@ -1,5 +1,4 @@
 [![中文](https://img.shields.io/badge/语言-中文-red)](README_zh.md)
-Please read the [TERMS.md](TERMS.md) of software license agreement before use this repository.
 CurseForge Mod Data Sync
 A fully automated system for fetching, updating, indexing, and publishing CurseForge mod metadata to a GitHub Release.
 It supports full dataset generation, incremental updates, data chunking, index building, and versioned publishing with strong integrity guarantees.
