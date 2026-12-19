@@ -25,6 +25,20 @@ def _clean_text(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _names(items) -> list[str]:
+    out = []
+    for x in items or []:
+        if not isinstance(x, dict):
+            continue
+        value = x.get("name")
+        if value is None:
+            continue
+        text = value if isinstance(value, str) else str(value)
+        if text.strip():
+            out.append(text)
+    return out
+
+
 def normalize_logo(mod: dict) -> dict:
     logo = mod.get("logo")
     if not isinstance(logo, dict):
@@ -123,13 +137,20 @@ def latest_files(mod: dict) -> list[dict]:
 
 def index_record(mod):
     logo = normalize_logo(mod)
+    versions = []
+    for item in mod.get("latestFilesIndexes") or []:
+        if not isinstance(item, dict):
+            continue
+        gv = item.get("gameVersion")
+        if isinstance(gv, str) and gv.strip() and gv not in versions:
+            versions.append(gv)
     record = {
         "name": mod.get("name"),
         "slug": mod.get("slug"),
-        "authors": [x.get("name") for x in (mod.get("authors") or []) if isinstance(x, dict) and x.get("name") is not None],
-        "categories": [x.get("name") for x in (mod.get("categories") or []) if isinstance(x, dict) and x.get("name") is not None],
+        "authors": _names(mod.get("authors")),
+        "categories": _names(mod.get("categories")),
         "downloads": mod.get("downloadCount", 0),
-        "versions": [x.get("gameVersion") for x in (mod.get("latestFilesIndexes") or []) if isinstance(x, dict) and x.get("gameVersion") is not None],
+        "versions": versions,
         "iconUrl": logo.get("thumbnailUrl") or logo.get("url") or "",
         "logo": logo,
         "screenshots": normalize_screenshots(mod),
@@ -148,8 +169,12 @@ def main():
     for shard in manifest["assets"]:
         for mod in iter_json_records(DATA_DIR / shard["name"]):
             mid = mod.get("id")
-            if mid is not None:
-                index[str(mid)] = index_record(mod)
+            if mid is None:
+                continue
+            record = index_record(mod)
+            if not record.get("name") or not record.get("slug"):
+                continue
+            index[str(mid)] = record
     save_json(INDEX_PATH, index)
     print(f"Index generated: {len(index)} entries.")
 
