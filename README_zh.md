@@ -1,163 +1,140 @@
-[![English](https://img.shields.io/badge/lang-English-blue)](README.md)
-中文说明
-CurseForge 模组数据同步系统
-一个用于自动抓取、更新、索引并发布 CurseForge 模组元数据 的完整自动化系统。
-支持 全量同步、增量同步、数据分片、索引构建 和 版本化发布，并具备强大的数据完整性保障。
+# CurseForge Mod 数据同步
 
-适用于构建大型模组数据库、镜像站、搜索引擎或分析平台。
+自动从 CurseForge API 抓取 Minecraft Mod 元数据，拆分成适合 GitHub Release 发布的 JSON 分片，生成轻量索引，并把版本化数据发布到固定 Release。
 
-功能特性
-✔ 全量抓取
-获取最多 10,000 个模组
+本仓库**不下载、不托管、不再分发 Mod JAR 文件**，只保存 API 生成的元数据和 CurseForge 源图片 URL。
 
-自动处理分页、限流、重试
+## 发布内容
 
-生成完整数据集与索引
+Release 标签固定为 `mods-data`，Release 描述中记录当前 manifest 指针：
 
-✔ 增量更新
-根据上次发布的时间戳抓取新模组
+```text
+CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
+```
 
-与旧数据合并
+| 文件 | 作用 |
+|---|---|
+| `manifest-v{version}.json` | 数据 schema、来源、游戏 ID、同步模式、水位线、Mod 总数、分片列表、索引校验信息和数据版本 |
+| `mods-v{version}-00001.json` | 完整 CurseForge Mod 原始记录，按大小拆分为多个分片 |
+| `mods_index-v{version}.json` | 轻量 Mod ID 索引，包含名称、作者、分类、版本、下载量和图片信息 |
 
-若无法找到旧 watermark，则增量同步中止
+### Manifest 字段
 
-✔ 稳健 API 处理
-自动节流
+| 字段 | 含义 |
+|---|---|
+| `schema_version` | 当前支持的 schema：`1` |
+| `source` | 数据来源：`CurseForge` |
+| `game_id` | CurseForge Minecraft 游戏 ID：`432` |
+| `mode` | `full` 全量同步或 `incremental` 增量同步 |
+| `generated_at` | UTC 生成时间 |
+| `incremental_watermark` | 增量分页使用的发布时间水位线 |
+| `pending_incremental_watermark` | 发布成功后才会生效的新水位线 |
+| `total_mods` | 当前发布快照中的 Mod 记录数量 |
+| `assets` | 分片文件名、字节大小、记录数量和 SHA-256 |
+| `index` | 索引文件名、字节大小和 SHA-256 |
+| `version` | 由 UTC 时间和 GitHub Run ID 生成的发布数据版本 |
 
-指数退避重试
+### 索引记录格式
 
-严格验证数据结构
+每条索引以 CurseForge Mod ID 为键：
 
-使用 UTC 时间戳
+```json
+{
+  "name": "示例 Mod",
+  "slug": "example-mod",
+  "authors": ["示例作者"],
+  "categories": ["Utility"],
+  "downloads": 123456,
+  "versions": ["1.21.1", "1.20.1"],
+  "iconUrl": "https://mediafilez.forgecdn.net/example-thumb.png",
+  "logo": {
+    "thumbnailUrl": "https://mediafilez.forgecdn.net/example-thumb.png",
+    "url": "https://mediafilez.forgecdn.net/example-logo.png",
+    "title": "示例 Mod 图标"
+  },
+  "screenshots": [
+    {
+      "id": 987654,
+      "title": "主界面",
+      "thumbnailUrl": "https://mediafilez.forgecdn.net/screenshot-thumb.png",
+      "url": "https://mediafilez.forgecdn.net/screenshot.png"
+    }
+  ]
+}
+```
 
-✔ 数据分片
-将数据拆分为多个 JSON 分片
+图片 URL 仍指向 CurseForge 源地址；本系统不下载或镜像图片二进制文件。
 
-目标大小约 1.8 GiB
+## 脚本说明
 
-最大限制 2 GiB
+| 脚本 | 职责 |
+|---|---|
+| `fetch_full.py` | 抓取当前 CurseForge Minecraft Mod 搜索窗口，并写入全量暂存分片 |
+| `restore_release.py` | 下载上一次 Release 的 manifest 和 Mod 分片，供增量更新合并 |
+| `fetch_incremental.py` | 抓取水位线之后发布的新 Mod，并与旧记录合并 |
+| `compact_data.py` | 校验去重、Manifest 总数、游戏 ID 和水位线，写出待发布分片 |
+| `build_index.py` | 生成轻量 Mod ID 索引，并规范化图标、Logo 和截图 URL |
+| `publish_release.py` | 版本化文件、校验本地分片/索引校验值、上传附件、核对远端附件大小、更新 Release 指针并清理旧托管附件 |
+| `sync_common.py` | 公共 API 节流、重试退避、JSON 工具、分片和 SHA-256 工具 |
 
-每个分片包含名称、大小、数量、SHA‑256
+## 定时流程
 
-✔ 索引构建
-生成 mods_index.json
+`.github/workflows/fetch.yml` 每小时运行一次，并自动判断同步模式：
 
-用于快速查找模组信息
+1. 如果固定 Release、manifest 指针或 manifest 附件缺失，执行**全量**抓取。
+2. 否则恢复上一次发布快照，执行**增量**抓取。
+3. 压缩并校验暂存数据。
+4. 构建索引。
+5. 把所有分片、索引和新 manifest 发布到 `mods-data` Release。
 
-✔ GitHub Release 发布
-上传所有分片、索引、manifest
+所有新附件上传并校验完成后，才会更新 Release 指针；新指针生效后，才删除旧的托管附件。
 
-校验远端文件大小与 SHA‑256
+## 环境变量
 
-在 Release body 中维护 manifest 指针
+| 变量 | 必需 | 说明 |
+|---|---:|---|
+| `CF_API_KEY` | 是 | CurseForge API Key，只给服务端同步流程使用，不能提交到仓库或分发给客户端。 |
+| `GITHUB_TOKEN` | 是 | 读取 Release、上传附件和更新 Release 描述使用的 GitHub Token。 |
+| `GITHUB_REPOSITORY` | 是 | `Owner/Repository`，GitHub Actions 中由 `${{ github.repository }}` 提供。 |
+| `RELEASE_TAG` | 否 | 固定 Release 标签，默认 `mods-data`。 |
+| `GITHUB_RUN_ID` | 否 | 提供时写入发布数据版本。 |
 
-自动清理旧版本文件
+## 限制与完整性
 
-✔ 每小时自动同步
-自动判断全量/增量模式
+- CurseForge 搜索分页受 API 最多 10,000 条结果窗口限制；总数超过该范围时流程中止，不发布不完整快照。
+- 分片目标大小约 1.8 GiB，并且必须低于 GitHub Release 单附件 2 GiB 限制。
+- 每个已发布分片和索引都记录本地字节大小和 SHA-256。
+- 增量水位线只有在发布成功后才会推进。
+- 校验阶段会拒绝重复 Mod ID。
+- `dateReleased` 缺失或无效时，增量流程会中止，不会静默推进水位线。
 
-恢复旧数据
+## 合规说明
 
-执行抓取 → 压缩 → 索引 → 发布
+- CurseForge API Key 是服务端机密，不能写入客户端、源码包、日志或公开 Release 附件。
+- 下游使用应遵守 CurseForge API 条款、作者归属、缓存规则和再分发限制。
+- 本仓库不托管 Mod JAR 文件；快照只包含元数据和图片源 URL。
 
-仓库结构
-Code
+## 本地开发
 
-Copy
-.
-├── fetch_full.py
-├── fetch_incremental.py
-├── restore_release.py
-├── compact_data.py
-├── build_index.py
-├── publish_release.py
-├── sync_common.py
-├── data/
-├── work/new_data/
-├── work/release/
-└── .github/workflows/sync.yml
-环境变量
-必需
-变量	
-说明
+```bash
+python -m pip install -r requirements.txt
 
-CF_API_KEY	
-CurseForge API 密钥
+export CF_API_KEY="你的-curseforge-api-key"
+export GITHUB_TOKEN="你的-github-token"
+export GITHUB_REPOSITORY="MCmodjiang/curseforge-get-mods"
 
-GITHUB_TOKEN	
-GitHub API Token
+# 全量重建
+python fetch_full.py
+python compact_data.py
+python build_index.py
+python publish_release.py
 
-GITHUB_REPOSITORY	
-仓库名称
+# 增量更新
+python restore_release.py
+python fetch_incremental.py
+python compact_data.py
+python build_index.py
+python publish_release.py
+```
 
-可选
-变量	
-说明
-
-RELEASE_TAG	
-Release 标签（默认：mods-data）
-
-GITHUB_RUN_ID	
-用于版本号生成
-
-同步模式
-全量同步
-触发条件：
-
-Release 不存在
-
-Release 无效
-
-步骤：
-
-抓取全部模组
-
-分片
-
-生成 manifest
-
-构建索引
-
-发布
-
-增量同步
-触发条件：
-
-Release 存在
-
-manifest 指针存在
-
-manifest 文件存在
-
-步骤：
-
-恢复旧数据
-
-抓取新模组
-
-合并数据
-
-分片
-
-生成新 manifest
-
-构建索引
-
-发布
-
-Manifest 示例
-（同英文版）
-
-适用场景
-模组搜索引擎
-
-模组元数据镜像
-
-数据分析平台
-
-离线数据库
-
-模组包自动化工具
-
-学术研究
-
+Python 唯一依赖是 `requests>=2.31.0,<3`。

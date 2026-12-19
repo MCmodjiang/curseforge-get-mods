@@ -1,213 +1,140 @@
-[![中文](https://img.shields.io/badge/语言-中文-red)](README_zh.md)
-CurseForge Mod Data Sync
-A fully automated system for fetching, updating, indexing, and publishing CurseForge mod metadata to a GitHub Release.
-It supports full dataset generation, incremental updates, data chunking, index building, and versioned publishing with strong integrity guarantees.
+# CurseForge Mod Data Sync
 
-This project is designed for building large‑scale mod databases, mirrors, search engines, or analytics pipelines.
+Automated pipeline that fetches Minecraft mod metadata from the CurseForge API, splits it into GitHub Release-sized JSON shards, builds a compact lookup index, and publishes versioned data to a fixed Release.
 
-Features
-✔ Full data fetch
-Retrieves up to 10,000 mods from the CurseForge API (API limit)
+This repository does **not** download, host, or redistribute Mod JAR files. It stores API-derived metadata and CurseForge source image URLs only.
 
-Handles pagination, rate limits, retries, and server errors
+## Published data
 
-Produces a complete dataset with manifest and index
+The Release tag is `mods-data`. The Release description points to the current manifest:
 
-✔ Incremental updates
-Fetches only newly released mods since the last published watermark
+```text
+CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
+```
 
-Merges new mods with previously published data
+| File | Purpose |
+|---|---|
+| `manifest-v{version}.json` | Data schema, source, game ID, sync mode, watermark, mod count, shard list, index checksum, data version |
+| `mods-v{version}-00001.json` | Full raw CurseForge mod records split into size-controlled shards |
+| `mods_index-v{version}.json` | Lightweight mod ID lookup table for names, authors, categories, versions, downloads and images |
 
-Ensures continuity: incremental sync aborts if the previous watermark cannot be reached
+### Manifest fields
 
-✔ Robust API handling
-Automatic throttling
+| Field | Meaning |
+|---|---|
+| `schema_version` | Current supported schema: `1` |
+| `source` | Source catalog: `CurseForge` |
+| `game_id` | CurseForge game ID for Minecraft: `432` |
+| `mode` | `full` or `incremental` |
+| `generated_at` | UTC generation time |
+| `incremental_watermark` | Release timestamp used for incremental pagination |
+| `pending_incremental_watermark` | Watermark to activate after successful publication |
+| `total_mods` | Number of mod records in the published snapshot |
+| `assets` | Shard file name, byte size, record count and SHA-256 |
+| `index` | Index file name, byte size and SHA-256 |
+| `version` | Published data version generated from UTC time and GitHub Run ID |
 
-Exponential backoff for 429/5xx responses
+### Index record format
 
-Strict validation of API payloads
+Each index entry is keyed by CurseForge Mod ID:
 
-UTC timestamp normalization
-
-✔ Data chunking
-Splits large datasets into multiple JSON shards
-
-Target shard size: ~1.8 GiB
-
-Hard limit: 2 GiB (GitHub Release asset limit)
-
-Each shard includes name, size, mod count, SHA‑256 checksum
-
-✔ Index generation
-Builds a compact mods_index.json for fast lookup
-
-Useful for search engines or downstream applications
-
-✔ GitHub Release publishing
-Uploads all shards, index, and manifest
-
-Verifies remote asset sizes and checksums
-
-Maintains a manifest pointer in the Release body
-
-Cleans up old versioned assets
-
-Supports draft reuse if a previous publish failed
-
-✔ Automated hourly sync
-Powered by GitHub Actions:
-
-Detects full or incremental mode
-
-Restores previous release data
-
-Runs fetch → compact → index → publish
-
-Concurrency control prevents duplicate runs
-
-Repository Structure
-Code
-
-Copy
-.
-├── fetch_full.py
-├── fetch_incremental.py
-├── restore_release.py
-├── compact_data.py
-├── build_index.py
-├── publish_release.py
-├── sync_common.py
-├── data/
-├── work/new_data/
-├── work/release/
-└── .github/workflows/sync.yml
-Environment Variables
-Required
-Variable	
-Description
-
-CF_API_KEY	
-CurseForge API key
-
-GITHUB_TOKEN	
-GitHub API token
-
-GITHUB_REPOSITORY	
-Owner/repo name
-
-Optional
-Variable	
-Description
-
-RELEASE_TAG	
-Release tag (default: mods-data)
-
-GITHUB_RUN_ID	
-Version stamping
-
-Sync Modes
-Full Sync
-Triggered when:
-
-No release exists
-
-Release is invalid
-
-Steps:
-
-Fetch all mods
-
-Chunk dataset
-
-Build manifest
-
-Build index
-
-Publish release
-
-Incremental Sync
-Triggered when:
-
-Release exists
-
-Manifest pointer exists
-
-Manifest asset exists
-
-Steps:
-
-Restore previous release data
-
-Fetch newly released mods
-
-Merge with existing dataset
-
-Chunk dataset
-
-Build new manifest
-
-Build index
-
-Publish release
-
-GitHub Actions Workflow
-Runs every hour:
-
-Yaml
-
-Copy
-schedule:
-  - cron: "0 * * * *"
-Workflow:
-
-Detect sync mode
-
-Fetch
-
-Compact
-
-Index
-
-Publish
-
-Manifest Example
-Json
-
-Copy
+```json
 {
-  "schema_version": 1,
-  "source": "CurseForge",
-  "game_id": 432,
-  "mode": "incremental",
-  "generated_at": "2024-01-01T00:00:00Z",
-  "incremental_watermark": "2023-12-31T23:00:00Z",
-  "pending_incremental_watermark": "2024-01-01T00:00:00Z",
-  "total_mods": 98765,
-  "assets": [
-    {
-      "name": "mods-v20240101T000000Z-00001.json",
-      "size": 1789234123,
-      "count": 5000,
-      "sha256": "..."
-    }
-  ],
-  "index": {
-    "name": "mods_index-v20240101T000000Z.json",
-    "size": 1234567,
-    "sha256": "..."
+  "name": "Example Mod",
+  "slug": "example-mod",
+  "authors": ["Example Author"],
+  "categories": ["Utility"],
+  "downloads": 123456,
+  "versions": ["1.21.1", "1.20.1"],
+  "iconUrl": "https://mediafilez.forgecdn.net/example-thumb.png",
+  "logo": {
+    "thumbnailUrl": "https://mediafilez.forgecdn.net/example-thumb.png",
+    "url": "https://mediafilez.forgecdn.net/example-logo.png",
+    "title": "Example Mod Logo"
   },
-  "version": "20240101T000000Z-123456"
+  "screenshots": [
+    {
+      "id": 987654,
+      "title": "Main Screen",
+      "thumbnailUrl": "https://mediafilez.forgecdn.net/screenshot-thumb.png",
+      "url": "https://mediafilez.forgecdn.net/screenshot.png"
+    }
+  ]
 }
-Use Cases
-Mod search engines
+```
 
-Metadata mirrors
+Image URLs remain CurseForge source URLs. The generator does not download or mirror image binaries.
 
-Analytics pipelines
+## Pipeline scripts
 
-Offline mod databases
+| Script | Responsibility |
+|---|---|
+| `fetch_full.py` | Fetch the full current CurseForge Minecraft mod search window and write staging shards |
+| `restore_release.py` | Download the previous Release manifest and mod shards for an incremental update |
+| `fetch_incremental.py` | Fetch mods released after the stored watermark and merge them with restored records |
+| `compact_data.py` | Validate deduplication, manifest totals, game ID and watermark; write validated release shards |
+| `build_index.py` | Build the compact mod ID index, including normalized icon/logo and screenshot URLs |
+| `publish_release.py` | Version files, verify local shard/index checksums, upload assets, verify remote asset sizes, update the Release pointer and remove obsolete managed assets |
+| `sync_common.py` | Shared API throttling, retry/backoff, JSON helpers, chunking and SHA-256 utilities |
 
-Modpack automation tools
+## Scheduled workflow
 
-Research datasets
+`.github/workflows/fetch.yml` runs hourly and detects the sync mode:
 
+1. If the fixed Release, manifest pointer or manifest asset is missing, run a **full** fetch.
+2. Otherwise restore the previous published snapshot and run an **incremental** fetch.
+3. Compact and validate staging data.
+4. Build the index.
+5. Publish all shards, the index and the new manifest to the `mods-data` Release.
+
+The pointer is updated only after every new asset has been uploaded and verified. Previous managed assets are removed after the new pointer is active.
+
+## Environment variables
+
+| Variable | Required | Description |
+|---|---:|---|
+| `CF_API_KEY` | Yes | CurseForge API key used by the server-side sync workflow. Never commit or distribute it. |
+| `GITHUB_TOKEN` | Yes | GitHub token used to read the Release, upload assets and update the Release body. |
+| `GITHUB_REPOSITORY` | Yes | `Owner/Repository`, supplied by GitHub Actions as `${{ github.repository }}`. |
+| `RELEASE_TAG` | No | Fixed Release tag; defaults to `mods-data`. |
+| `GITHUB_RUN_ID` | No | Included in the published data version when provided. |
+
+## Limits and integrity
+
+- CurseForge search pagination is limited to the API's 10,000-result window; the pipeline aborts if the reported total exceeds it.
+- Shards target about 1.8 GiB and must remain below the GitHub Release asset 2 GiB limit.
+- Every published shard and index record contains its local byte size and SHA-256.
+- The incremental watermark is only advanced after a successful publish.
+- Duplicate Mod IDs are rejected during validation.
+- Missing or invalid `dateReleased` values abort incremental progress instead of silently advancing the watermark.
+
+## Compliance notes
+
+- The CurseForge API key is a server-side secret and must not be embedded in distributed clients, source archives, logs or public Release assets.
+- Downstream use should follow CurseForge's API terms, attribution requirements, caching rules and redistribution restrictions.
+- Mod JAR files are not hosted by this repository; this snapshot only contains metadata and image source URLs.
+
+## Local development
+
+```bash
+python -m pip install -r requirements.txt
+
+export CF_API_KEY="your-curseforge-api-key"
+export GITHUB_TOKEN="your-github-token"
+export GITHUB_REPOSITORY="MCmodjiang/curseforge-get-mods"
+
+# Full rebuild
+python fetch_full.py
+python compact_data.py
+python build_index.py
+python publish_release.py
+
+# Incremental update
+python restore_release.py
+python fetch_incremental.py
+python compact_data.py
+python build_index.py
+python publish_release.py
+```
+
+`requests>=2.31.0,<3` is the only Python dependency.
