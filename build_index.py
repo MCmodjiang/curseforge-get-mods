@@ -67,6 +67,30 @@ def normalize_screenshots(mod: dict) -> list[dict]:
     return result
 
 
+def latest_files(mod: dict) -> list[list]:
+    """每个游戏版本保留一个最新正式版文件：[fileId, gameVersion, fileName]。
+
+    下载地址由客户端按 ForgeCDN 规则拼接，索引里只存三元组以控制体积：
+        https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
+    只收录 releaseType == 1 的正式版；fileId 单调递增，取最大值即最新。
+    """
+    best: dict[str, list] = {}
+    for item in mod.get("latestFilesIndexes") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("releaseType") not in (1, None):
+            continue
+        file_id = item.get("fileId")
+        file_name = item.get("fileName") or item.get("filename")
+        game_version = item.get("gameVersion") or ""
+        if not isinstance(file_id, int) or file_id <= 0 or not file_name:
+            continue
+        current = best.get(game_version)
+        if current is None or file_id > current[0]:
+            best[game_version] = [file_id, game_version, file_name]
+    return sorted(best.values(), key=lambda x: x[0], reverse=True)
+
+
 def index_record(mod):
     logo = normalize_logo(mod)
     return {
@@ -79,6 +103,7 @@ def index_record(mod):
         "iconUrl": logo.get("thumbnailUrl") or logo.get("url") or "",
         "logo": logo,
         "screenshots": normalize_screenshots(mod),
+        "files": latest_files(mod),
     }
 
 
