@@ -7,6 +7,10 @@ DATA_DIR = ROOT / "work" / "release"
 INDEX_PATH = DATA_DIR / "mods_index.json"
 MAX_SCREENSHOTS = 8
 
+MOD_LOADER = {1: "forge", 2: "fabric", 3: "quilt", 4: "neoforge"}
+HASH_ALGO = {1: "sha1", 2: "md5"}
+DEP_TYPE = {1: "required", 2: "optional", 3: "incompatible", 4: "embedded"}
+
 
 def _valid_url(value) -> str:
     if not isinstance(value, str):
@@ -14,14 +18,6 @@ def _valid_url(value) -> str:
     value = value.strip()
     if value.startswith("https://") or value.startswith("http://"):
         return value
-    return ""
-
-
-def _asset_url(asset: dict) -> str:
-    for key in ("thumbnailUrl", "url"):
-        url = _valid_url(asset.get(key))
-        if url:
-            return url
     return ""
 
 
@@ -67,14 +63,14 @@ def normalize_screenshots(mod: dict) -> list[dict]:
     return result
 
 
-def latest_files(mod: dict) -> list[list]:
-    """每个游戏版本保留一个最新正式版文件：[fileId, gameVersion, fileName]。
+def latest_files(mod: dict) -> list[dict]:
+    """每个游戏版本保留一个最新正式版文件，并从 latestFiles 补齐大小、哈希、依赖。
 
-    下载地址由客户端按 ForgeCDN 规则拼接，索引里只存三元组以控制体积：
+    下载地址由客户端按 ForgeCDN 规则拼接：
         https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
-    只收录 releaseType == 1 的正式版；fileId 单调递增，取最大值即最新。
+    上游记录缺失的字段直接省略，不写空值。
     """
-    best: dict[str, list] = {}
+    best: dict[str, dict] = {}
     for item in mod.get("latestFilesIndexes") or []:
         if not isinstance(item, dict):
             continue
@@ -85,10 +81,44 @@ def latest_files(mod: dict) -> list[list]:
         game_version = item.get("gameVersion") or ""
         if not isinstance(file_id, int) or file_id <= 0 or not file_name:
             continue
-        current = best.get(game_version)
-        if current is None or file_id > current[0]:
-            best[game_version] = [file_id, game_version, file_name]
-    return sorted(best.values(), key=lambda x: x[0], reverse=True)
+        if game_version not in best or file_id > best[game_version]["fileId"]:
+            raw_loader = item.get("modLoader")
+            mod_loader = MOD_LOADER.get(raw_loader, raw_loader if isinstance(raw_loader, str) else "")
+            best[game_version] = {
+                "fileId": file_id,
+                "fileName": file_name,
+                "gameVersion": game_version,
+                "modLoader": mod_loader,
+            }
+
+    by_id = {}
+    for f in mod.get("latestFiles") or []:
+        if isinstance(f, dict) and isinstance(f.get("id"), int):
+            by_id[f["id"]] = f
+
+    for entry in best.values():
+        meta = by_id.get(entry["fileId"])
+        if not meta:
+            continue
+        size = meta.get("fileLength") or meta.get("fileSize")
+        if isinstance(size, int) and size > 0:
+            entry["size"] = size
+        for h in meta.get("hashes") or []:
+            if isinstance(h, dict) and h.get("value"):
+                entry["hash"] = h["value"]
+                entry["hashType"] = HASH_ALGO.get(h.get("algorithm"), "unknown")
+                break
+        deps = []
+        for d in meta.get("dependencies") or []:
+            if isinstance(d, dict) and d.get("modId"):
+                deps.append({
+                    "modId": d["modId"],
+                    "type": DEP_TYPE.get(d.get("dependencyType"), "unknown"),
+                })
+        if deps:
+            entry["deps"] = deps
+
+    return sorted(best.values(), key=lambda x: x["fileId"], reverse=True)
 
 
 def index_record(mod):
