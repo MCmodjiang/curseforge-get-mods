@@ -16,7 +16,7 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 |---|---|
 | `manifest-v{version}.json` | 数据 schema、来源、游戏 ID、同步模式、水位线、Mod 总数、分片列表、索引校验信息和数据版本 |
 | `mods-v{version}-00001.json` | 完整 CurseForge Mod 原始记录，按大小拆分为多个分片 |
-| `mods_index-v{version}.json` | 轻量 Mod ID 索引，包含名称、作者、分类、版本、下载量和图片信息 |
+| `mods_index-v{version}.json` | 轻量 Mod ID 索引，包含名称、作者、分类、版本、下载量、图片信息和各游戏版本的最新文件名 |
 
 ### Manifest 字段
 
@@ -25,7 +25,8 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 | `schema_version` | 当前支持的 schema：`1` |
 | `source` | 数据来源：`CurseForge` |
 | `game_id` | CurseForge Minecraft 游戏 ID：`432` |
-| `mode` | `full` 全量同步或 `incremental` 增量同步 |
+| `mode` | `seed` 冷启动、`incremental` 增量同步 |
+| `seed_limit` | 冷启动拉取的 Mod 记录条数上限 |
 | `generated_at` | UTC 生成时间 |
 | `incremental_watermark` | 增量分页使用的发布时间水位线 |
 | `pending_incremental_watermark` | 发布成功后才会生效的新水位线 |
@@ -59,21 +60,33 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
       "thumbnailUrl": "https://mediafilez.forgecdn.net/screenshot-thumb.png",
       "url": "https://mediafilez.forgecdn.net/screenshot.png"
     }
+  ],
+  "files": [
+    [5123456, "1.20.1", "example-mod-1.20.1-1.0.0.jar"],
+    [5098765, "1.21.1", "example-mod-1.21.1-1.0.0.jar"]
   ]
 }
 ```
 
-图片 URL 仍指向 CurseForge 源地址；本系统不下载或镜像图片二进制文件。
+`files` 中每个元素是 `[fileId, gameVersion, fileName]` 三元组，每个游戏版本只保留一个最新正式版（`releaseType == 1`）。
+
+为了控制索引体积，三元组不存完整 URL，下载地址由客户端按 ForgeCDN 规则拼接：
+
+```text
+https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
+```
+
+`fileName` 需要做 URL 编码（空格转 `%20`）。图片 URL 仍指向 CurseForge 源地址，本系统不下载或镜像图片二进制文件。
 
 ## 脚本说明
 
 | 脚本 | 职责 |
 |---|---|
-| `fetch_full.py` | 抓取当前 CurseForge Minecraft Mod 搜索窗口，并写入全量暂存分片 |
+| `fetch_full.py` | 冷启动：按发布日期倒序抓取最近 9,000 条 Mod，写入暂存分片 |
 | `restore_release.py` | 下载上一次 Release 的 manifest 和 Mod 分片，供增量更新合并 |
 | `fetch_incremental.py` | 抓取水位线之后发布的新 Mod，并与旧记录合并 |
 | `compact_data.py` | 校验去重、Manifest 总数、游戏 ID 和水位线，写出待发布分片 |
-| `build_index.py` | 生成轻量 Mod ID 索引，并规范化图标、Logo 和截图 URL |
+| `build_index.py` | 生成轻量 Mod ID 索引，规范化图标、Logo、截图 URL，并提取各版本最新文件名 |
 | `publish_release.py` | 版本化文件、校验本地分片/索引校验值、上传附件、核对远端附件大小、更新 Release 指针并清理旧托管附件 |
 | `sync_common.py` | 公共 API 节流、重试退避、JSON 工具、分片和 SHA-256 工具 |
 
@@ -81,7 +94,7 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 
 `.github/workflows/fetch.yml` 每小时运行一次，并自动判断同步模式：
 
-1. 如果固定 Release、manifest 指针或 manifest 附件缺失，执行**全量**抓取。
+1. 如果固定 Release、manifest 指针或 manifest 附件缺失，执行**冷启动**抓取。
 2. 否则恢复上一次发布快照，执行**增量**抓取。
 3. 压缩并校验暂存数据。
 4. 构建索引。
@@ -101,7 +114,7 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 
 ## 限制与完整性
 
-- CurseForge 搜索分页受 API 最多 10,000 条结果窗口限制；总数超过该范围时流程中止，不发布不完整快照。
+- CurseForge 搜索分页最多只能访问前 10,000 条结果，而 Minecraft 的 Mod 总数远超该窗口，因此冷启动只取最近 9,000 条；更早的历史 Mod 不会补齐，数据集由每小时增量持续扩张。
 - 分片目标大小约 1.8 GiB，并且必须低于 GitHub Release 单附件 2 GiB 限制。
 - 每个已发布分片和索引都记录本地字节大小和 SHA-256。
 - 增量水位线只有在发布成功后才会推进。
@@ -123,7 +136,7 @@ export CF_API_KEY="你的-curseforge-api-key"
 export GITHUB_TOKEN="你的-github-token"
 export GITHUB_REPOSITORY="MCmodjiang/curseforge-get-mods"
 
-# 全量重建
+# 冷启动
 python fetch_full.py
 python compact_data.py
 python build_index.py
