@@ -16,7 +16,7 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 |---|---|
 | `manifest-v{version}.json` | 数据 schema、来源、游戏 ID、同步模式、水位线、Mod 总数、分片列表、索引校验信息和数据版本 |
 | `mods-v{version}-00001.json` | 完整 CurseForge Mod 原始记录，按大小拆分为多个分片 |
-| `mods_index-v{version}.json` | 轻量 Mod ID 索引，包含名称、作者、分类、版本、下载量、图片信息和各游戏版本的最新文件名 |
+| `mods_index-v{version}.json` | 轻量 Mod ID 索引，包含名称、作者、分类、版本、下载量、图片信息，以及各游戏版本最新文件的加载器、大小、哈希与依赖 |
 
 ### Manifest 字段
 
@@ -62,21 +62,29 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
     }
   ],
   "files": [
-    [5123456, "1.20.1", "example-mod-1.20.1-1.0.0.jar"],
-    [5098765, "1.21.1", "example-mod-1.21.1-1.0.0.jar"]
+    {
+      "fileId": 5123456,
+      "fileName": "example-mod-1.20.1-1.0.0.jar",
+      "gameVersion": "1.20.1",
+      "modLoader": "forge",
+      "size": 1234567,
+      "hash": "sha1-hex",
+      "hashType": "sha1",
+      "deps": [{ "modId": 987654, "type": "required" }]
+    }
   ]
 }
 ```
 
-`files` 中每个元素是 `[fileId, gameVersion, fileName]` 三元组，每个游戏版本只保留一个最新正式版（`releaseType == 1`）。
+`files` 每个元素对应一个游戏版本的最新正式版（`releaseType == 1`）。`fileId`、`fileName`、`gameVersion`、`modLoader` 来自 `latestFilesIndexes`；`size`、`hash`、`hashType`、`deps` 来自 `latestFiles`，上游记录没有这些字段时对应键省略，不写空值。
 
-为了控制索引体积，三元组不存完整 URL，下载地址由客户端按 ForgeCDN 规则拼接：
+下载地址由客户端按 ForgeCDN 规则拼接（索引不存完整 URL）：
 
 ```text
 https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
 ```
 
-`fileName` 需要做 URL 编码（空格转 `%20`）。图片 URL 仍指向 CurseForge 源地址，本系统不下载或镜像图片二进制文件。
+`fileName` 需要做 URL 编码（空格转 `%20`）。`modLoader` 取值：`forge` / `fabric` / `quilt` / `neoforge`；`deps[].type` 取值：`required` / `optional` / `incompatible` / `embedded`。`dateReleased` / `dateModified` 为上游原始发布与更新时间（ISO 字符串），缺失时省略。图片 URL 仍指向 CurseForge 源地址，本系统不下载或镜像图片二进制文件。
 
 ## 脚本说明
 
@@ -86,7 +94,7 @@ https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
 | `restore_release.py` | 下载上一次 Release 的 manifest 和 Mod 分片，供增量更新合并 |
 | `fetch_incremental.py` | 抓取水位线之后发布的新 Mod，并与旧记录合并 |
 | `compact_data.py` | 校验去重、Manifest 总数、游戏 ID 和水位线，写出待发布分片 |
-| `build_index.py` | 生成轻量 Mod ID 索引，规范化图标、Logo、截图 URL，并提取各版本最新文件名 |
+| `build_index.py` | 生成轻量 Mod ID 索引，规范化图标、Logo、截图 URL，并提取各版本最新文件的加载器、大小、哈希与依赖 |
 | `publish_release.py` | 版本化文件、校验本地分片/索引校验值、上传附件、核对远端附件大小、更新 Release 指针并清理旧托管附件 |
 | `sync_common.py` | 公共 API 节流、重试退避、JSON 工具、分片和 SHA-256 工具 |
 

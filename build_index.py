@@ -123,7 +123,7 @@ def latest_files(mod: dict) -> list[dict]:
 
 def index_record(mod):
     logo = normalize_logo(mod)
-    return {
+    record = {
         "name": mod.get("name"),
         "slug": mod.get("slug"),
         "authors": [x.get("name") for x in (mod.get("authors") or []) if isinstance(x, dict) and x.get("name") is not None],
@@ -135,6 +135,11 @@ def index_record(mod):
         "screenshots": normalize_screenshots(mod),
         "files": latest_files(mod),
     }
+    if mod.get("dateReleased"):
+        record["dateReleased"] = mod["dateReleased"]
+    if mod.get("dateModified"):
+        record["dateModified"] = mod["dateModified"]
+    return record
 
 
 def main():

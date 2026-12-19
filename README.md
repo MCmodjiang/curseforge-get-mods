@@ -16,7 +16,7 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 |---|---|
 | `manifest-v{version}.json` | Data schema, source, game ID, sync mode, watermark, mod count, shard list, index checksum, data version |
 | `mods-v{version}-00001.json` | Full raw CurseForge mod records split into size-controlled shards |
-| `mods_index-v{version}.json` | Lightweight mod ID lookup table for names, authors, categories, versions, downloads, images and the latest file name per game version |
+| `mods_index-v{version}.json` | Lightweight mod ID lookup table for names, authors, categories, versions, downloads, images, plus the loader, size, hash and dependencies of the latest file per game version |
 
 ### Manifest fields
 
@@ -62,21 +62,29 @@ Each index entry is keyed by CurseForge Mod ID:
     }
   ],
   "files": [
-    [5123456, "1.20.1", "example-mod-1.20.1-1.0.0.jar"],
-    [5098765, "1.21.1", "example-mod-1.21.1-1.0.0.jar"]
+    {
+      "fileId": 5123456,
+      "fileName": "example-mod-1.20.1-1.0.0.jar",
+      "gameVersion": "1.20.1",
+      "modLoader": "forge",
+      "size": 1234567,
+      "hash": "sha1-hex",
+      "hashType": "sha1",
+      "deps": [{ "modId": 987654, "type": "required" }]
+    }
   ]
 }
 ```
 
-Each `files` element is a `[fileId, gameVersion, fileName]` triple, keeping one latest release-type file (`releaseType == 1`) per game version.
+Each `files` element is the latest release-type file (`releaseType == 1`) for one game version. `fileId`, `fileName`, `gameVersion` and `modLoader` come from `latestFilesIndexes`; `size`, `hash`, `hashType` and `deps` come from `latestFiles`. When the upstream record lacks a field, the key is omitted instead of written as empty.
 
-To keep the index small, no full URL is stored; clients build the download address from the ForgeCDN rule:
+Clients build the download address from the ForgeCDN rule (no full URL is stored in the index):
 
 ```text
 https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
 ```
 
-`fileName` must be URL-encoded (spaces become `%20`). Image URLs remain CurseForge source URLs; the generator does not download or mirror image binaries.
+`fileName` must be URL-encoded (spaces become `%20`). `modLoader` is one of `forge` / `fabric` / `quilt` / `neoforge`; `deps[].type` is one of `required` / `optional` / `incompatible` / `embedded`. `dateReleased` / `dateModified` are the upstream release and update timestamps (ISO strings), omitted when missing. Image URLs remain CurseForge source URLs; the generator does not download or mirror image binaries.
 
 ## Pipeline scripts
 
@@ -86,7 +94,7 @@ https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
 | `restore_release.py` | Download the previous Release manifest and mod shards for an incremental update |
 | `fetch_incremental.py` | Fetch mods released after the stored watermark and merge them with restored records |
 | `compact_data.py` | Validate deduplication, manifest totals, game ID and watermark; write validated release shards |
-| `build_index.py` | Build the compact mod ID index, including normalized icon/logo/screenshot URLs and the latest file name per version |
+| `build_index.py` | Build the compact mod ID index, including normalized icon/logo/screenshot URLs and the loader, size, hash and dependencies of the latest file per version |
 | `publish_release.py` | Version files, verify local shard/index checksums, upload assets, verify remote asset sizes, update the Release pointer and remove obsolete managed assets |
 | `sync_common.py` | Shared API throttling, retry/backoff, JSON helpers, chunking and SHA-256 utilities |
 
