@@ -9,6 +9,7 @@ API_BASE = "https://api.curseforge.com/v1"
 GAME_ID = 432
 PAGE_SIZE = 50
 MAX_SEARCH_RESULTS = 10_000
+DEFAULT_SEED_LIMIT = 9000
 SORT_FIELD_RELEASED_DATE = 11
 SORT_ORDER_DESC = "desc"
 REQUEST_INTERVAL = 1.0
@@ -100,6 +101,31 @@ def fetch_all_pages() -> Iterator[dict]:
         index += len(page)
         if not page or index >= expected_total:
             break
+
+def iter_recent_mods(limit: int = DEFAULT_SEED_LIMIT) -> Iterator[dict]:
+    """按发布日期倒序取最近 N 条记录，用于冷启动。
+
+    CurseForge 的搜索分页最多只能访问前 10,000 条，因此全量抓取在 Minecraft
+    这类 20 万量级的目录下必然失败。冷启动先拿一个可用子集，历史数据不再补齐，
+    之后由每小时的增量流程持续扩张。
+    """
+    if limit <= 0 or limit > MAX_SEARCH_RESULTS:
+        raise RuntimeError(f"Seed limit must be within 1..{MAX_SEARCH_RESULTS:,}.")
+    seen: set = set()
+    index = 0
+    while index < limit:
+        page, _total = fetch_page(index, SORT_FIELD_RELEASED_DATE, SORT_ORDER_DESC)
+        if not page:
+            break
+        for mod in page:
+            mid = mod.get("id")
+            if mid is None or mid in seen:
+                continue
+            seen.add(mid)
+            yield mod
+            if len(seen) >= limit:
+                return
+        index += len(page)
 
 def iter_released_mods_since(watermark: str) -> Iterator[dict]:
     boundary = parse_api_datetime(watermark)
