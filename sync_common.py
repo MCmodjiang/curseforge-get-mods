@@ -77,11 +77,10 @@ def fetch_page(index: int, sort_field: int | None = None, sort_order: str | None
         params["sortField"] = sort_field
     if sort_order is not None:
         params["sortOrder"] = sort_order
-    result = _request(f"{API_BASE}/mods/search", params).get("data")
-    if not isinstance(result, dict):
-        raise RuntimeError("Invalid CurseForge search response data.")
-    mods = result.get("data")
-    total = result.get("pagination", {}).get("totalCount")
+    payload = _request(f"{API_BASE}/mods/search", params)
+    mods = payload.get("data")
+    pagination = payload.get("pagination")
+    total = pagination.get("totalCount") if isinstance(pagination, dict) else None
     if not isinstance(mods, list) or not isinstance(total, int):
         raise RuntimeError("Invalid CurseForge pagination response.")
     return mods, total

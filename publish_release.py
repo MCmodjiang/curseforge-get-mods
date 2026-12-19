@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "work" / "release"
 API = "https://api.github.com"
 TAG = os.getenv("RELEASE_TAG", "mods-data")
-MANAGED = re.compile(r"^(?:manifest|mods_index|mods)-v[0-9A-Za-z_.-]+\\.json$")
+MANAGED = re.compile(r"^(?:manifest|mods_index|mods)-v[0-9A-Za-z_.-]+\.json$")
 
 def headers():
     token = os.getenv("GITHUB_TOKEN", "")

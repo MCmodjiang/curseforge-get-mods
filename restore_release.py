@@ -1,7 +1,7 @@
 from pathlib import Path
 import os, re, shutil
 import requests
-from sync_common import save_json
+from sync_common import sha256_file
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -23,14 +23,14 @@ def main():
         raise RuntimeError("No existing mods-data Release. Run a full fetch first.")
     r.raise_for_status()
     release = r.json()
-    match = re.search(r"^CURSEFORGE_DATA_MANIFEST=(manifest-v[0-9A-Za-z_.-]+\\.json)$", release.get("body") or "", re.M)
+    match = re.search(r"^CURSEFORGE_DATA_MANIFEST=(manifest-v[0-9A-Za-z_.-]+\.json)$", release.get("body") or "", re.M)
     if not match:
         raise RuntimeError("Release description has no valid manifest pointer.")
     assets = {a["name"]: a for a in release.get("assets", [])}
     manifest_name = match.group(1)
     if manifest_name not in assets:
         raise RuntimeError("Referenced manifest asset is missing.")
-    def download(name, target):
+    def download(name, target, expected_size=None, expected_sha256=None):
         asset = assets.get(name)
         if not asset:
             raise RuntimeError(f"Release asset missing: {name}")
@@ -38,6 +38,10 @@ def main():
         response.raise_for_status()
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(response.content)
+        if expected_size is not None and target.stat().st_size != expected_size:
+            raise RuntimeError(f"Restored asset size mismatch: {name}")
+        if expected_sha256 and sha256_file(target) != expected_sha256:
+            raise RuntimeError(f"Restored asset checksum mismatch: {name}")
     if DATA.exists():
         shutil.rmtree(DATA)
     DATA.mkdir(parents=True)
@@ -46,7 +50,7 @@ def main():
     import json
     manifest = json.loads(manifest_path.read_text("utf-8"))
     for item in manifest["assets"]:
-        download(item["name"], DATA / item["name"])
+        download(item["name"], DATA / item["name"], item.get("size"), item.get("sha256"))
     print(f"Restored {manifest.get('total_mods')} records from Release.")
 if __name__ == "__main__":
     main()
