@@ -16,7 +16,7 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 |---|---|
 | `manifest-v{version}.json` | Data schema, source, game ID, sync mode, watermark, mod count, shard list, index checksum, data version |
 | `mods-v{version}-00001.json` | Full raw CurseForge mod records split into size-controlled shards |
-| `mods_index-v{version}.json` | Lightweight mod ID lookup table for names, authors, categories, versions, downloads and images |
+| `mods_index-v{version}.json` | Lightweight mod ID lookup table for names, authors, categories, versions, downloads, images and the latest file name per game version |
 
 ### Manifest fields
 
@@ -25,7 +25,8 @@ CURSEFORGE_DATA_MANIFEST=manifest-v{version}.json
 | `schema_version` | Current supported schema: `1` |
 | `source` | Source catalog: `CurseForge` |
 | `game_id` | CurseForge game ID for Minecraft: `432` |
-| `mode` | `full` or `incremental` |
+| `mode` | `seed` cold start or `incremental` update |
+| `seed_limit` | Upper bound of mod records pulled during a cold start |
 | `generated_at` | UTC generation time |
 | `incremental_watermark` | Release timestamp used for incremental pagination |
 | `pending_incremental_watermark` | Watermark to activate after successful publication |
@@ -59,21 +60,33 @@ Each index entry is keyed by CurseForge Mod ID:
       "thumbnailUrl": "https://mediafilez.forgecdn.net/screenshot-thumb.png",
       "url": "https://mediafilez.forgecdn.net/screenshot.png"
     }
+  ],
+  "files": [
+    [5123456, "1.20.1", "example-mod-1.20.1-1.0.0.jar"],
+    [5098765, "1.21.1", "example-mod-1.21.1-1.0.0.jar"]
   ]
 }
 ```
 
-Image URLs remain CurseForge source URLs. The generator does not download or mirror image binaries.
+Each `files` element is a `[fileId, gameVersion, fileName]` triple, keeping one latest release-type file (`releaseType == 1`) per game version.
+
+To keep the index small, no full URL is stored; clients build the download address from the ForgeCDN rule:
+
+```text
+https://edge.forgecdn.net/files/{fileId // 1000}/{fileId % 1000}/{fileName}
+```
+
+`fileName` must be URL-encoded (spaces become `%20`). Image URLs remain CurseForge source URLs; the generator does not download or mirror image binaries.
 
 ## Pipeline scripts
 
 | Script | Responsibility |
 |---|---|
-| `fetch_full.py` | Fetch the full current CurseForge Minecraft mod search window and write staging shards |
+| `fetch_full.py` | Cold start: fetch the 9,000 most recently released mods by release date and write staging shards |
 | `restore_release.py` | Download the previous Release manifest and mod shards for an incremental update |
 | `fetch_incremental.py` | Fetch mods released after the stored watermark and merge them with restored records |
 | `compact_data.py` | Validate deduplication, manifest totals, game ID and watermark; write validated release shards |
-| `build_index.py` | Build the compact mod ID index, including normalized icon/logo and screenshot URLs |
+| `build_index.py` | Build the compact mod ID index, including normalized icon/logo/screenshot URLs and the latest file name per version |
 | `publish_release.py` | Version files, verify local shard/index checksums, upload assets, verify remote asset sizes, update the Release pointer and remove obsolete managed assets |
 | `sync_common.py` | Shared API throttling, retry/backoff, JSON helpers, chunking and SHA-256 utilities |
 
@@ -81,7 +94,7 @@ Image URLs remain CurseForge source URLs. The generator does not download or mir
 
 `.github/workflows/fetch.yml` runs hourly and detects the sync mode:
 
-1. If the fixed Release, manifest pointer or manifest asset is missing, run a **full** fetch.
+1. If the fixed Release, manifest pointer or manifest asset is missing, run a **cold start** fetch.
 2. Otherwise restore the previous published snapshot and run an **incremental** fetch.
 3. Compact and validate staging data.
 4. Build the index.
@@ -101,7 +114,7 @@ The pointer is updated only after every new asset has been uploaded and verified
 
 ## Limits and integrity
 
-- CurseForge search pagination is limited to the API's 10,000-result window; the pipeline aborts if the reported total exceeds it.
+- CurseForge search pagination can only reach the first 10,000 results, far below Minecraft's mod catalog, so a cold start takes the 9,000 most recent mods. Older mods are not backfilled; the dataset grows through hourly incremental updates.
 - Shards target about 1.8 GiB and must remain below the GitHub Release asset 2 GiB limit.
 - Every published shard and index record contains its local byte size and SHA-256.
 - The incremental watermark is only advanced after a successful publish.
@@ -123,7 +136,7 @@ export CF_API_KEY="your-curseforge-api-key"
 export GITHUB_TOKEN="your-github-token"
 export GITHUB_REPOSITORY="MCmodjiang/curseforge-get-mods"
 
-# Full rebuild
+# Cold start
 python fetch_full.py
 python compact_data.py
 python build_index.py
