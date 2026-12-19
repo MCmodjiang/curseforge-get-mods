@@ -92,8 +92,8 @@ def latest_files(mod: dict) -> list[dict]:
             continue
         file_id = item.get("fileId")
         file_name = item.get("fileName") or item.get("filename")
-        game_version = item.get("gameVersion") or ""
-        if not isinstance(file_id, int) or file_id <= 0 or not file_name:
+        game_version = (item.get("gameVersion") or "").strip()
+        if not isinstance(file_id, int) or file_id <= 0 or not file_name or not game_version:
             continue
         if game_version not in best or file_id > best[game_version]["fileId"]:
             raw_loader = item.get("modLoader")
